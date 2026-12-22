@@ -2,7 +2,7 @@ function plot_avalanches(arg1, arg2)
 % PLOT_AVALANCHES - Visualizes neuronal avalanches.
 %
 % Usage:
-%   plot_avalanches(results, sessions)  -> Log-log size vs. duration scaling + exponent chi
+%   plot_avalanches(results, sessions)  -> Log-log size vs. duration scaling + weighted chi, DCC, sigma
 %   plot_avalanches(events, frames)     -> Spike raster with shaded avalanche bounds
 
     if isstruct(arg1)
@@ -31,27 +31,40 @@ function plot_scaling(results, sessions)
             subplot(num_sessions, 3, (s - 1) * 3 + st);
 
             if isempty(av.sizes) || isempty(av.durations) || numel(unique(av.durations)) < 2
-                title(sprintf('%s: %s (No Scaling)', upper(drug), state_titles{st}), 'Color', col);
+                title(sprintf('%s: %s (Insufficient Avalanches)', upper(drug), state_titles{st}), 'Color', col);
                 continue;
             end
 
             scatter(av.durations, av.sizes, 15, col, 'filled', 'MarkerFaceAlpha', 0.2);
             hold on;
 
-            [unique_L, ~, grp] = unique(av.durations);
-            mean_S = accumarray(grp(:), av.sizes(:), [], @mean)';
-            plot(unique_L, mean_S, 'ko', 'MarkerSize', 5, 'MarkerFaceColor', 'k');
+            if isfield(av, 'stats') && ~isempty(av.stats.unique_L) && ~isempty(av.stats.fit_poly)
+                unique_L = av.stats.unique_L;
+                mean_S   = av.stats.mean_S;
+                p        = av.stats.fit_poly;
+                chi      = av.stats.chi;
+                dcc_val  = av.stats.DCC;
+                sig_val  = av.stats.branching_sigma;
+            else
+                [unique_L, ~, grp] = unique(av.durations);
+                mean_S  = accumarray(grp(:), av.sizes(:), [], @mean)';
+                p       = polyfit(log10(unique_L), log10(mean_S), 1);
+                chi     = p(1);
+                dcc_val = NaN;
+                sig_val = NaN;
+            end
 
-            p   = polyfit(log10(unique_L), log10(mean_S), 1);
-            chi = p(1);
+            plot(unique_L, mean_S, 'ko', 'MarkerSize', 5, 'MarkerFaceColor', 'k');
             fit_L = linspace(min(unique_L), max(unique_L), 100);
             plot(fit_L, 10.^polyval(p, log10(fit_L)), 'k-', 'LineWidth', 2);
             hold off;
 
             set(gca, 'XScale', 'log', 'YScale', 'log');
-            title(sprintf('%s: %s', upper(drug), state_titles{st}), 'Color', col);
+            title(sprintf('%s: %s (n=%d)', upper(drug), state_titles{st}, numel(av.sizes)), 'Color', col);
             xlabel('Duration L (bins)'); ylabel('Size S (spikes)');
-            legend('Raw Avalanches', '<S> per L', sprintf('\\chi = %.2f', chi), 'Location', 'northwest');
+
+            fit_lbl = sprintf('\\chi=%.2f | DCC=%.2f | \\sigma=%.2f', chi, dcc_val, sig_val);
+            legend('Raw Avalanches', '<S> per L', fit_lbl, 'Location', 'northwest', 'Box', 'off');
             grid on; axis square;
         end
     end

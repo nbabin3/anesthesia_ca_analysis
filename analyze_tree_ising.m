@@ -1,12 +1,13 @@
-function [J_matrix, h_vector, tree_adj, I_matrix, S_sim, f_c] = analyze_tree_ising(events, num_samples)
+function [J_matrix, h_vector, tree_adj, I_matrix, S_sim, f_c, metrics, edges] = analyze_tree_ising(events, num_samples)
 % ANALYZE_TREE_ISING - Exactly solvable minimax entropy Ising model on a tree
 % (Lynn et al., 2025) for binary {0, 1} spike events.
 %
 % Uses vectorized MI calculation, Prim's maximum spanning tree, exact algebraic
-% (J, h) solutions, and exact ancestral tree sampling (no MCMC needed).
+% (J, h) solutions, exact ancestral sampling, and connected-covariance metrics.
 
     if nargin < 2 || isempty(num_samples), num_samples = 10000; end
 
+    events = double(events > 0);
     [N_cells, T_bins] = size(events);
     epsilon = 1e-6;
 
@@ -55,7 +56,7 @@ function [J_matrix, h_vector, tree_adj, I_matrix, S_sim, f_c] = analyze_tree_isi
         parent(better) = v_new;
     end
 
-    % 4. Exact Algebraic Solutions for J and h (Lynn et al., 2025, Eq. 7 & 8)
+    % 4. Exact Algebraic Solutions for J and h in {0, 1} convention (Lynn et al., Eq. 7 & 8)
     J_matrix = zeros(N_cells, N_cells);
     for k = 1:size(edges, 1)
         i = edges(k, 1);
@@ -82,7 +83,6 @@ function [J_matrix, h_vector, tree_adj, I_matrix, S_sim, f_c] = analyze_tree_isi
     end
 
     % 5. Exact i.i.d. Ancestral Sampling on the Tree (in {0, 1} event space)
-    % Prim's edge list is already topologically ordered from root node 1.
     S_sim = zeros(N_cells, num_samples);
     S_sim(1, :) = double(rand(1, num_samples) < m(1));
     for k = 1:(N_cells - 1)
@@ -95,8 +95,8 @@ function [J_matrix, h_vector, tree_adj, I_matrix, S_sim, f_c] = analyze_tree_isi
         S_sim(v, :) = double(rand(1, num_samples) < p_v);
     end
 
-    sim_prob = (S_sim * S_sim') / num_samples;
-    tri_idx = triu(true(N_cells), 1);
-    f_c = corr(sim_prob(tri_idx), C(tri_idx), 'Type', 'Pearson');
-    fprintf('       [Tree-Ising Result] Exact Sample fc = %.3f\n', f_c);
+    metrics = evaluate_binary_model(S_sim, events);
+    f_c     = metrics.fc;
+    fprintf('       [Tree-Ising Result] fc = %.3f | fc_cov = %.3f | JS(P_K) = %.4f bits\n', ...
+        metrics.fc, metrics.fc_cov, metrics.js_pk);
 end

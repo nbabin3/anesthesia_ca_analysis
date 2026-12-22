@@ -22,17 +22,17 @@ cfg.event_opts      = struct('height', exp(-1), 'distance', 10, 'prominence', ex
 
 % Analytical model parameters & toggles
 cfg.run_ising             = true;
-cfg.run_ising_grid_search = false;
+cfg.run_ising_grid_search = false;   % Also sweep spatial prior lambda_sp alongside L2 CV
 cfg.ising_decay           = 100;
 cfg.num_ising_samples     = 10000;
 
 cfg.run_rbm               = true;
 cfg.num_hidden_units      = 10;
-cfg.rbm_iters             = 500;
+cfg.rbm_epochs            = 200;     % Centered mini-batch PCD-5 epochs
 cfg.num_rbm_samples       = 10000;
 
 cfg.run_ddc               = true;
-cfg.ddc_relu_thresh       = 0;
+cfg.ddc_relu_thresh       = 0;       % Applied on per-neuron zero-median z-scored traces
 cfg.ddc_tau               = 0.4;
 
 cfg.run_tree_ising        = true;
@@ -164,50 +164,67 @@ for s = 1:numel(cfg.sessions)
         res.splithalf.(['FR_' sh '_1']) = sum(ev_use(:, 1:mid_e), 2) / (mid_e / eff_fps);
         res.splithalf.(['FR_' sh '_2']) = sum(ev_use(:, mid_e+1:end), 2) / ((size(ev_use, 2) - mid_e) / eff_fps);
 
-        % Avalanches (Capek et al., 2023)
-        [av_sz, av_dur, av_frames, av_theta] = analyze_avalanches(ev_use);
+        % Avalanches + Criticality Metrics (Capek et al., 2023 + MR Branching Ratio)
+        [av_sz, av_dur, av_frames, av_theta, av_stats] = analyze_avalanches(ev_use);
         res.avalanches.(sname) = struct('sizes', av_sz, 'durations', av_dur, ...
-                                        'frames', av_frames, 'theta', av_theta);
+                                        'frames', av_frames, 'theta', av_theta, 'stats', av_stats);
 
-        % Spatially-Constrained Ising Model + Thermodynamics
+        % Pairwise Ising Model (L2-Regularized Symmetric PLM) + Thermodynamics
         if cfg.run_ising
-            fprintf('\n--- %s ISING MODEL (%s) ---\n', upper(sname), drug);
-            [J, W_sp, ising_p, h, fc, S_sim, R_ss, R_mm, ee, ss, mm] = analyze_ising_model( ...
+            fprintf('\n--- %s ISING MODEL (PLM, %s) ---\n', upper(sname), drug);
+            [J, W_sp, ising_p, h, fc, S_sim, R_ss, R_mm, ee, ss, mm, is_met] = analyze_ising_model( ...
                 ev_use, stat_clean, cfg.ising_decay, cfg.run_ising_grid_search, cfg.num_ising_samples);
 
             if st == 1, res.ising.spatial_prior = W_sp; end
-            res.ising.(sname) = struct('J', J, 'h', h, 'params', ising_p, 'S_sim', S_sim, 'fc', fc);
+            res.ising.(sname) = struct('J', J, 'h', h, 'params', ising_p, 'S_sim', S_sim, ...
+                                       'fc', fc, 'fc_cov', is_met.fc_cov, 'js_pk', is_met.js_pk);
             res.ising.rates.(['sim_' sname]) = mean((S_sim + 1) / 2, 2) * eff_fps;
-            res.validation.(sname) = struct('ee', ee, 'ss', ss, 'mm', mm, 'R_ee_ss', R_ss, 'R_ee_mm', R_mm);
+            res.validation.(sname) = struct('ee', ee, 'ss', ss, 'mm', mm, ...
+                                            'R_ee_ss', R_ss, 'R_ee_mm', R_mm, ...
+                                            'fc_cov', is_met.fc_cov, 'js_pk', is_met.js_pk);
 
-            % Thermodynamics on empirical {-1, +1} spins with fitted (J, h, beta)
-            [E_ts, C_val, pdf_E, bins_E, edges_E] = analyze_thermodynamics(2 * ev_use - 1, J, h, ising_p.beta);
-            res.thermo.(sname) = struct('E', E_ts, 'C', C_val, 'pdf_E', pdf_E, 'bins', bins_E, 'edges', edges_E);
+            [E_ts, C_val, pdf_E, bins_E, edges_E, th_ext] = analyze_thermodynamics(2 * ev_use - 1, J, h, ising_p.beta, 'ising');
+            res.thermo.(sname) = struct('E', E_ts, 'C', C_val, 'C_indep', th_ext.C_indep, ...
+                                        'delta_C', th_ext.delta_C, ...
+                                        'pdf_E', pdf_E, 'bins', bins_E, 'edges', edges_E);
         end
 
-        % Restricted Boltzmann Machine
+        % Restricted Boltzmann Machine (Centered Mini-Batch PCD-5)
         if cfg.run_rbm
             fprintf('\n--- %s RBM (%s) ---\n', upper(sname), drug);
             [W_rbm, a_rbm, b_rbm, H_rbm, rbm_sim] = analyze_rbm( ...
-                ev_use, cfg.num_hidden_units, cfg.rbm_iters, 0.05, cfg.num_rbm_samples);
+                ev_use, cfg.num_hidden_units, cfg.rbm_epochs, 0.02, cfg.num_rbm_samples);
             res.rbm.(sname) = struct('W', W_rbm, 'a', a_rbm, 'b', b_rbm, 'H_probs', H_rbm, ...
                                      'v_sim', rbm_sim.v_sim, 'fc', rbm_sim.fc, ...
+                                     'fc_cov', rbm_sim.fc_cov, 'js_pk', rbm_sim.js_pk, ...
                                      'mae_J', rbm_sim.mae_J, 'mae_rate', rbm_sim.mae_rate);
         end
 
-        % Directed Connectivity (Nonlinear DDC, using effective sampling rate eff_fps)
+        % Directed Connectivity (Z-Scored, Savitzky-Golay, Ridge-CV DDC)
         if cfg.run_ddc
             fprintf('\n--- %s DDC (%s) ---\n', upper(sname), drug);
-            [W_ddc, F_sim, R2_ddc, MSE_ddc] = analyze_ddc(F_use, eff_fps, cfg.ddc_relu_thresh, cfg.ddc_tau);
-            res.ddc.(sname) = struct('W', W_ddc, 'F_sim', F_sim, 'R2', R2_ddc, 'MSE', MSE_ddc);
+            [W_ddc, F_sim, R2_ddc, MSE_ddc, gamma_ddc] = analyze_ddc( ...
+                F_use, eff_fps, cfg.ddc_relu_thresh, cfg.ddc_tau, true);
+            res.ddc.(sname) = struct('W', W_ddc, 'F_sim', F_sim, 'R2', R2_ddc, ...
+                                     'MSE', MSE_ddc, 'gamma', gamma_ddc);
         end
 
-        % Exact Minimax Entropy Tree-Ising Model (Lynn et al., 2025)
+        % Exact Minimax Entropy Tree-Ising (Lynn et al., 2025) + Exact BP C(T) Sweep
         if cfg.run_tree_ising
             fprintf('\n--- %s TREE-ISING (%s) ---\n', upper(sname), drug);
-            [J_tr, h_tr, adj_tr, MI_tr, F_sim_tr, fc_tr] = analyze_tree_ising(ev_use, cfg.num_ising_samples);
-            res.ising_tree.(sname) = struct('J', J_tr, 'h', h_tr, 'tree', adj_tr, ...
-                                            'MI', MI_tr, 'F_sim', F_sim_tr, 'fc', fc_tr);
+            [J_tr, h_tr, adj_tr, MI_tr, F_sim_tr, fc_tr, tr_met, tr_edges] = analyze_tree_ising( ...
+                ev_use, cfg.num_ising_samples);
+            res.ising_tree.(sname) = struct('J', J_tr, 'h', h_tr, 'tree', adj_tr, 'edges', tr_edges, ...
+                                            'MI', MI_tr, 'F_sim', F_sim_tr, 'fc', fc_tr, ...
+                                            'fc_cov', tr_met.fc_cov, 'js_pk', tr_met.js_pk);
+
+            [Et, Ct, pdft, binst, edgest, tr_th] = analyze_thermodynamics( ...
+                ev_use, J_tr, h_tr, 1.0, 'ising_01', tr_edges);
+            res.thermo_tree.(sname) = struct('E', Et, 'C', Ct, 'C_indep', tr_th.C_indep, ...
+                                             'delta_C', tr_th.delta_C, 'pdf_E', pdft, ...
+                                             'bins', binst, 'edges', edgest, ...
+                                             'T_grid', tr_th.T_grid, 'C_curve', tr_th.C_curve, ...
+                                             'T_star', tr_th.T_star, 'C_exact_T1', tr_th.C_exact_T1);
         end
     end
 
@@ -251,11 +268,10 @@ if ~isempty(active)
     plot_activity_heatmaps(results, active, 'both');
     plot_firing_rates(results, active);
     plot_avalanches(results, active);
-    if cfg.run_ising
+    if cfg.run_ising || cfg.run_tree_ising
         plot_thermodynamics(results, active);
     end
 
-    % Stacked trace/event inspection for last active session (defaults to keta if present)
     stack_drug = active{end};
     plot_trace_event_stack(results.(stack_drug).highres.F_awake, ...
                            results.(stack_drug).highres.events_awake, ...

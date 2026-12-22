@@ -1,4 +1,4 @@
-function [S_sim, simulated_prob, f_c] = simulate_ising_mcmc(J, h, beta, empirical_events, num_samples, burn_in)
+function [S_sim, simulated_prob, f_c, metrics] = simulate_ising_mcmc(J, h, beta, empirical_events, num_samples, burn_in)
 % SIMULATE_ISING_MCMC - Glauber Gibbs sampler for a symmetric Ising model
 % with {-1, +1} spins and Hamiltonian H(S) = -h'*S - 0.5*S'*J*S.
 %
@@ -12,8 +12,9 @@ function [S_sim, simulated_prob, f_c] = simulate_ising_mcmc(J, h, beta, empirica
     J(1:N+1:end) = 0;
     h = h(:);
 
-    % Initialize random {-1, +1} spin state and local field C = h + J*S
-    S = 2 * double(rand(N, 1) > 0.5) - 1;
+    % Initialize spin state from independent marginals (faster burn-in for sparse data)
+    p_init = 0.5 * (1 + tanh(beta * h));
+    S = 2 * double(rand(N, 1) < p_init) - 1;
     C = h + J * S;
 
     S_sim = zeros(N, num_samples);
@@ -36,7 +37,6 @@ function [S_sim, simulated_prob, f_c] = simulate_ising_mcmc(J, h, beta, empirica
             end
         end
 
-        % Periodic exact refresh to prevent floating-point drift
         if mod(t, 1000) == 0
             C = h + J * S;
         end
@@ -46,18 +46,16 @@ function [S_sim, simulated_prob, f_c] = simulate_ising_mcmc(J, h, beta, empirica
         end
     end
 
-    % Evaluate joint firing probability agreement (f_c) in {0, 1} event space
-    events_sim = (S_sim + 1) / 2;
-    if min(empirical_events(:)) >= 0
-        events_emp = double(empirical_events > 0);
+    if nargin >= 4 && ~isempty(empirical_events)
+        metrics = evaluate_binary_model(S_sim, empirical_events);
+        simulated_prob = metrics.sim_prob;
+        f_c = metrics.fc;
+        fprintf('       [Result] fc = %.3f | fc_cov = %.3f | JS(P_K) = %.4f bits | Rate Err = %.4f\n', ...
+            metrics.fc, metrics.fc_cov, metrics.js_pk, metrics.mae_rate);
     else
-        events_emp = (empirical_events + 1) / 2;
+        ev_sim = (S_sim + 1) / 2;
+        simulated_prob = (ev_sim * ev_sim') / num_samples;
+        f_c = NaN;
+        metrics = struct('sim_prob', simulated_prob);
     end
-
-    simulated_prob = (events_sim * events_sim') / num_samples;
-    empirical_prob = (events_emp * events_emp') / size(events_emp, 2);
-
-    tri_idx = triu(true(N), 1);
-    f_c = corr(simulated_prob(tri_idx), empirical_prob(tri_idx), 'Type', 'Pearson');
-    fprintf('       [Result] Model fc = %.3f\n', f_c);
 end
