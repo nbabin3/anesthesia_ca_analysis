@@ -1,16 +1,34 @@
-function [sizes, durations, frames, theta_eff, stats] = analyze_avalanches(events)
+function [sizes, durations, frames, theta_eff, stats] = analyze_avalanches(events, fps, pop_continuous)
 % ANALYZE_AVALANCHES - Extracts neuronal avalanches using Capek et al. (2023)
-% log-normal thresholding with integer-floor singleton protection, weighted
+% log-normal thresholding with integer-floor singleton protection, count-weighted
 % scaling exponent chi, discrete CSN MLE (tau, alpha), Deviation from
-% Criticality Coefficient (DCC), and subsampling-invariant branching ratio sigma.
+% Criticality Coefficient (DCC), and nonlinear profile-LS branching ratio sigma
+% (Wilting & Priesemann, 2018).
+%
+% Inputs:
+%   events         : N_cells x T_bins binary {0, 1} matrix (prefer fine bins, e.g. 33 ms)
+%   fps            : Sampling rate of `events` in Hz (default: 30)
+%   pop_continuous : Optional 1 x T continuous population activity (e.g. sum of CASCADE probs)
+%                    used for companion continuous branching ratio estimation.
+
+    if nargin < 2 || isempty(fps), fps = 30; end
+    if nargin < 3, pop_continuous = []; end
 
     pop_activity = sum(double(events > 0), 1);
     max_pop = floor(max(pop_activity));
 
+    [sig_bin, mr_r2] = estimate_branching_mr(pop_activity, fps);
+    if ~isempty(pop_continuous)
+        [sig_cont, ~] = estimate_branching_mr(pop_continuous, fps);
+    else
+        sig_cont = NaN;
+    end
+
     stats = struct('theta_raw', 0, 'theta_eff', 0, 'count', 0, ...
                    'chi', NaN, 'tau', NaN, 'alpha', NaN, ...
                    'chi_pred', NaN, 'DCC', NaN, ...
-                   'branching_sigma', estimate_branching_mr(pop_activity), ...
+                   'branching_sigma', sig_bin, 'branching_mr_r2', mr_r2, ...
+                   'branching_sigma_cont', sig_cont, ...
                    'unique_L', [], 'mean_S', [], 'counts_L', [], 'fit_poly', []);
 
     if isempty(max_pop) || max_pop <= 0
@@ -60,7 +78,6 @@ function [sizes, durations, frames, theta_eff, stats] = analyze_avalanches(event
     sizes     = cs(ends + 1) - cs(starts);
     frames    = [starts(:), ends(:)];
 
-    % Filter out any single-spike artifacts (S < 2)
     keep = sizes >= 2;
     sizes     = sizes(keep);
     durations = durations(keep);
@@ -80,7 +97,6 @@ function [sizes, durations, frames, theta_eff, stats] = analyze_avalanches(event
     stats.mean_S   = mean_S;
     stats.counts_L = counts_L;
 
-    % Prefer durations observed >= 3 times to prevent noisy tail leverage
     fit_mask = counts_L >= 3;
     if sum(fit_mask) < 2
         fit_mask = true(size(unique_L));
@@ -108,13 +124,11 @@ function [sizes, durations, frames, theta_eff, stats] = analyze_avalanches(event
 end
 
 function gamma_hat = discrete_powerlaw_mle(x)
-    % Continuous-corrected discrete power-law MLE (Clauset et al., 2009)
     x = x(x >= 1);
     if numel(x) < 10 || numel(unique(x)) < 3
         gamma_hat = NaN;
         return;
     end
-
     x_min = min(x);
     denom = sum(log(x / (x_min - 0.5)));
     if denom <= 0
@@ -124,13 +138,16 @@ function gamma_hat = discrete_powerlaw_mle(x)
     end
 end
 
-function sigma_hat = estimate_branching_mr(A)
-    % Subsampling-invariant multistep regression branching ratio (Wilting & Priesemann, 2018)
-    A = A(:);
+function [sigma_hat, r2_fit] = estimate_branching_mr(A, fps)
+    % Subsampling-invariant MR branching ratio (Wilting & Priesemann, 2018)
+    % Solved via exact 1D profile nonlinear least squares: r_k ~ b * sigma^k
+    % (never produces NaN from noisy zero-crossings in sparse regimes).
+    A = double(A(:));
     T = numel(A);
-    k_max = min(15, floor(T / 10));
-    if k_max < 2 || var(A) < 1e-12
-        sigma_hat = NaN;
+    k_max = min(max(15, round(fps)), floor(T / 10));
+
+    if k_max < 3 || var(A) < 1e-12
+        sigma_hat = NaN; r2_fit = NaN;
         return;
     end
 
@@ -142,29 +159,47 @@ function sigma_hat = estimate_branching_mr(A)
         if v1 > 1e-12
             c = cov(a1, a2);
             rk(k) = c(1, 2) / v1;
-        else
-            rk(k) = 0;
         end
     end
 
-    % Use initial contiguous positive autocorrelation lags before noise crossing
-    first_nonpos = find(rk <= 0, 1, 'first');
-    if isempty(first_nonpos)
-        k_end = k_max;
-    else
-        k_end = first_nonpos - 1;
+    % Skip lag 1 if refractory dip makes r_1 < r_2
+    k_start = 1;
+    if rk(1) < rk(2) && k_max >= 4
+        k_start = 2;
     end
+    ks = k_start:k_max;
+    y  = rk(ks);
 
-    if k_end < 2
-        sigma_hat = NaN;
+    if max(y) <= 0
+        sigma_hat = 0; r2_fit = 0;
         return;
     end
 
-    ks = (1:k_end)';
-    ys = log(rk(1:k_end))';
-    ws = (rk(1:k_end).^2)';
-    W  = diag(ws);
-    X  = [ks, ones(size(ks))];
-    b  = (X' * W * X) \ (X' * W * ys);
-    sigma_hat = min(max(exp(b(1)), 0), 1.5);
+    % Coarse-to-fine 1D profile least squares for m in [0.05, 1.05]
+    m_coarse = linspace(0.05, 1.05, 201);
+    [m_best, ~] = profile_ls_exp(ks, y, m_coarse);
+
+    m_fine = linspace(max(0.01, m_best - 0.01), min(1.05, m_best + 0.01), 41);
+    [sigma_hat, b_best] = profile_ls_exp(ks, y, m_fine);
+
+    y_pred = b_best * (sigma_hat .^ ks);
+    ss_tot = sum((y - mean(y)).^2);
+    r2_fit = 1 - sum((y - y_pred).^2) / max(ss_tot, eps);
+end
+
+function [m_best, b_best] = profile_ls_exp(ks, y, m_grid)
+    best_sse = Inf;
+    m_best   = m_grid(1);
+    b_best   = 0;
+    for m = m_grid
+        mk  = m .^ ks;
+        den = sum(mk.^2);
+        b   = max(0, sum(y .* mk) / max(den, eps));
+        sse = sum((y - b * mk).^2);
+        if sse < best_sse
+            best_sse = sse;
+            m_best   = m;
+            b_best   = b;
+        end
+    end
 end

@@ -1,6 +1,6 @@
 function plot_thermodynamics(results, sessions)
 % PLOT_THERMODYNAMICS - Renders Energy PDFs, Specific Heat bar charts, and
-% (when available) exact Tree-Ising Specific Heat temperature sweeps C(T).
+% (when available) exact Tree-Ising C(T) sweeps with independent Schottky nulls.
 
     sessions = plot_utils.active_sessions(results, sessions);
     has_thermo = sessions(cellfun(@(d) isfield(results.(d), 'thermo'), sessions));
@@ -46,14 +46,14 @@ function plot_thermodynamics(results, sessions)
 
         set(gca, 'XTick', 1:num_s, 'XTickLabel', upper(has_thermo), 'TickDir', 'out', 'Box', 'off', 'FontSize', 12);
         ylabel('Specific Heat (C = \beta^2 Var(E) / N)');
-        title('Thermodynamic Specific Heat (PLM Ising)');
+        title('Thermodynamic Specific Heat (Sparse PLM Ising)');
         legend({'Awake', 'Anesthesia', 'Recovery'}, 'Location', 'northeast', 'Box', 'off');
     end
 
-    % Figure 3: Exact Tree-Ising Temperature Sweep C(T) & Critical Peak T*
+    % Figure 3: Exact Tree-Ising C(T) vs Independent Schottky Null C_indep(T)
     if ~isempty(has_tree)
         num_t = numel(has_tree);
-        figure('Name', 'Exact Specific Heat Temperature Sweep C(T)', 'Color', 'w', 'Position', [120, 120, 480 * num_t, 400]);
+        figure('Name', 'Exact Specific Heat Temperature Sweep C(T)', 'Color', 'w', 'Position', [120, 120, 480 * num_t, 420]);
         for s = 1:num_t
             drug = has_tree{s};
             tt   = results.(drug).thermo_tree;
@@ -61,18 +61,27 @@ function plot_thermodynamics(results, sessions)
 
             subplot(1, num_t, s);
             hold on;
-            plot(tt.awake.T_grid,    tt.awake.C_curve,    '-', 'Color', c_aw,  'LineWidth', 2);
-            plot(tt.anesth.T_grid,   tt.anesth.C_curve,   '-', 'Color', col,   'LineWidth', 2.2);
-            plot(tt.recovery.T_grid, tt.recovery.C_curve, '-', 'Color', c_rec, 'LineWidth', 2);
-            xline(1.0, 'k--', 'LineWidth', 1.2);
+            h1 = plot(tt.awake.T_grid,    tt.awake.C_curve,    '-', 'Color', c_aw,  'LineWidth', 2);
+            h2 = plot(tt.anesth.T_grid,   tt.anesth.C_curve,   '-', 'Color', col,   'LineWidth', 2.2);
+            h3 = plot(tt.recovery.T_grid, tt.recovery.C_curve, '-', 'Color', c_rec, 'LineWidth', 2);
+
+            % Dashed independent-null Schottky curves for direct collective-excess comparison
+            if isfield(tt.awake, 'C_indep_curve') && ~isempty(tt.awake.C_indep_curve)
+                plot(tt.awake.T_grid,    tt.awake.C_indep_curve,    ':', 'Color', c_aw,  'LineWidth', 1.2);
+                plot(tt.anesth.T_grid,   tt.anesth.C_indep_curve,   ':', 'Color', col,   'LineWidth', 1.2);
+                plot(tt.recovery.T_grid, tt.recovery.C_indep_curve, ':', 'Color', c_rec, 'LineWidth', 1.2);
+            end
+            h4 = xline(1.0, 'k--', 'LineWidth', 1.2);
             hold off;
 
-            title(sprintf('Exact Tree C(T): %s', upper(drug)));
+            title(sprintf('Exact Tree C(T) vs Indep (dotted): %s', upper(drug)));
             xlabel('Temperature T = 1/\beta'); ylabel('Exact Specific Heat C(T)');
-            legend({sprintf('Awake (T*=%.2f)', tt.awake.T_star), ...
-                    sprintf('%s (T*=%.2f)', upper(drug), tt.anesth.T_star), ...
-                    sprintf('Recov (T*=%.2f)', tt.recovery.T_star), 'Operating T=1'}, ...
-                    'Location', 'northeast', 'Box', 'off');
+            legend([h1, h2, h3, h4], ...
+                {sprintf('Awake (T*=%.2f, T*_{ex}=%.2f)', tt.awake.T_star, tt.awake.T_star_excess), ...
+                 sprintf('%s (T*=%.2f, T*_{ex}=%.2f)', upper(drug), tt.anesth.T_star, tt.anesth.T_star_excess), ...
+                 sprintf('Recov (T*=%.2f, T*_{ex}=%.2f)', tt.recovery.T_star, tt.recovery.T_star_excess), ...
+                 'Operating T=1'}, ...
+                'Location', 'northeast', 'Box', 'off', 'FontSize', 8);
             grid on; set(gca, 'TickDir', 'out', 'Box', 'off', 'FontSize', 10);
         end
     end

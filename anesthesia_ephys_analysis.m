@@ -6,8 +6,8 @@ bin_size_ms   = 33; % Match ~30 Hz Ca2+ imaging resolution
 data_dir      = '/Users/nilesbabin/Documents/Research/lab work/Leow Lab/anesthesia/Anesthesia_CA1/Anesthesia/electrophysiology/SUA/Isoflurane/1407/Spike Matrices';
 drug          = 'isoflurane';
 num_hidden    = 20;
-max_epochs    = 200;
-learning_rate = 0.02;
+max_epochs    = 150;
+learning_rate = 0.01;
 
 states     = {'awake', 'anesth', 'recovery'};
 mat_files  = {'Matrix1.mat', 'Matrix2.mat', 'Matrix3.mat'};

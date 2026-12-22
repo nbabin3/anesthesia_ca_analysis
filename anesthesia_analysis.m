@@ -10,30 +10,32 @@ cfg.meta_path       = '/Users/nilesbabin/Documents/Research/lab work/Leow Lab/an
 cfg.mouse_id        = '8235';
 cfg.sessions        = {'isoflurane', 'MMF', 'keta'};
 
-cfg.neuropil_factor = 0.7;
-cfg.frame_rate      = 30;       % Raw acquisition FPS (Hz)
-cfg.analyze_binned  = true;     % Run models on time-binned data
-cfg.bin_size        = 1 / 10;   % Seconds per bin (10 Hz when binned)
+cfg.neuropil_factor    = 0.7;
+cfg.frame_rate         = 30;       % Raw acquisition FPS (Hz)
+cfg.analyze_binned     = true;     % Run network models on time-binned data
+cfg.bin_size           = 1 / 10;   % Seconds per bin for Ising/RBM/DDC (10 Hz)
+cfg.avalanche_bin_size = 1 / 30;   % Finer bin size for avalanches & branching ratio (33 ms native)
 
 % Event extraction: 'cascade_peaks' | 'cascade_discrete' | 'zscore_peaks' | 'oasis'
+% distance = 3 frames (100 ms) preserves CA1 burst dynamics without refractory artifacts
 cfg.event_method    = 'cascade_peaks';
-cfg.event_opts      = struct('height', exp(-1), 'distance', 10, 'prominence', exp(-1), ...
+cfg.event_opts      = struct('height', exp(-1), 'distance', 3, 'prominence', exp(-1), ...
                              'frame_rate', cfg.frame_rate, 'smoothing', 0.050);
 
 % Analytical model parameters & toggles
 cfg.run_ising             = true;
-cfg.run_ising_grid_search = false;   % Also sweep spatial prior lambda_sp alongside L2 CV
+cfg.run_ising_grid_search = false;   % Also sweep spatial prior lambda_sp alongside L1/L2 CV
 cfg.ising_decay           = 100;
 cfg.num_ising_samples     = 10000;
 
 cfg.run_rbm               = true;
 cfg.num_hidden_units      = 10;
-cfg.rbm_epochs            = 200;     % Centered mini-batch PCD-5 epochs
+cfg.rbm_epochs            = 150;     % SVD-init Adam Centered PCD-5 epochs
 cfg.num_rbm_samples       = 10000;
 
 cfg.run_ddc               = true;
 cfg.ddc_relu_thresh       = 0;       % Applied on per-neuron zero-median z-scored traces
-cfg.ddc_tau               = 0.4;
+cfg.ddc_tau               = 0.4;     % Default candidate included alongside CV/empirical tau
 
 cfg.run_tree_ising        = true;
 cfg.hierarchy_source      = 'ising'; % 'ising' | 'coactivity' | 'ddc' | 'tree'
@@ -46,10 +48,11 @@ eff_fps = cfg.frame_rate;
 if cfg.analyze_binned
     eff_fps = 1 / cfg.bin_size;
 end
+av_fps = min(cfg.frame_rate, 1 / cfg.avalanche_bin_size);
 
 results = struct();
-results.params = struct('bin_size', cfg.bin_size, 'frame_rate', cfg.frame_rate, ...
-                        'eff_fps', eff_fps, 'cfg', cfg);
+results.params = struct('bin_size', cfg.bin_size, 'avalanche_bin_size', cfg.avalanche_bin_size, ...
+                        'frame_rate', cfg.frame_rate, 'eff_fps', eff_fps, 'av_fps', av_fps, 'cfg', cfg);
 
 opts = detectImportOptions(cfg.meta_path);
 opts.VariableNamingRule = 'preserve';
@@ -112,6 +115,7 @@ for s = 1:numel(cfg.sessions)
         res.highres.(['F_' sname])   = F_hr;
         res.highres.(['F_z_' sname]) = F_z_hr;
 
+        F_c_hr = [];
         if has_cascade
             F_c_hr = F_cascade_concat(:, idx);
             res.highres.(['F_c_' sname]) = F_c_hr;
@@ -129,7 +133,7 @@ for s = 1:numel(cfg.sessions)
         end
         res.highres.(['events_' sname]) = ev_hr;
 
-        % Rebin data
+        % Rebin data for network models
         F_bin   = rebin_data(F_hr,   cfg.frame_rate, cfg.bin_size, 'mean');
         F_z_bin = rebin_data(F_z_hr, cfg.frame_rate, cfg.bin_size, 'mean');
         ev_bin  = rebin_data(ev_hr,  cfg.frame_rate, cfg.bin_size, 'binary');
@@ -138,7 +142,6 @@ for s = 1:numel(cfg.sessions)
         res.(['F_z_' sname]) = F_z_bin;
         res.events.(sname)   = ev_bin;
 
-        % Select active resolution (binned vs high-res)
         if cfg.analyze_binned
             F_use  = F_bin;
             ev_use = ev_bin;
@@ -164,14 +167,25 @@ for s = 1:numel(cfg.sessions)
         res.splithalf.(['FR_' sh '_1']) = sum(ev_use(:, 1:mid_e), 2) / (mid_e / eff_fps);
         res.splithalf.(['FR_' sh '_2']) = sum(ev_use(:, mid_e+1:end), 2) / ((size(ev_use, 2) - mid_e) / eff_fps);
 
-        % Avalanches + Criticality Metrics (Capek et al., 2023 + MR Branching Ratio)
-        [av_sz, av_dur, av_frames, av_theta, av_stats] = analyze_avalanches(ev_use);
+        % Avalanches + Criticality Metrics at finer temporal resolution (cfg.avalanche_bin_size)
+        if cfg.avalanche_bin_size <= (1 / cfg.frame_rate) + 1e-9
+            ev_av = ev_hr;
+            pop_cont = [];
+            if ~isempty(F_c_hr), pop_cont = sum(F_c_hr, 1); end
+        else
+            ev_av = rebin_data(ev_hr, cfg.frame_rate, cfg.avalanche_bin_size, 'binary');
+            pop_cont = [];
+            if ~isempty(F_c_hr)
+                pop_cont = sum(rebin_data(F_c_hr, cfg.frame_rate, cfg.avalanche_bin_size, 'sum'), 1);
+            end
+        end
+        [av_sz, av_dur, av_frames, av_theta, av_stats] = analyze_avalanches(ev_av, av_fps, pop_cont);
         res.avalanches.(sname) = struct('sizes', av_sz, 'durations', av_dur, ...
                                         'frames', av_frames, 'theta', av_theta, 'stats', av_stats);
 
-        % Pairwise Ising Model (L2-Regularized Symmetric PLM) + Thermodynamics
+        % Pairwise Ising Model (Sparse Elastic-Net + Debiased PLM) + Thermodynamics
         if cfg.run_ising
-            fprintf('\n--- %s ISING MODEL (PLM, %s) ---\n', upper(sname), drug);
+            fprintf('\n--- %s ISING MODEL (SPARSE PLM, %s) ---\n', upper(sname), drug);
             [J, W_sp, ising_p, h, fc, S_sim, R_ss, R_mm, ee, ss, mm, is_met] = analyze_ising_model( ...
                 ev_use, stat_clean, cfg.ising_decay, cfg.run_ising_grid_search, cfg.num_ising_samples);
 
@@ -189,24 +203,24 @@ for s = 1:numel(cfg.sessions)
                                         'pdf_E', pdf_E, 'bins', bins_E, 'edges', edges_E);
         end
 
-        % Restricted Boltzmann Machine (Centered Mini-Batch PCD-5)
+        % Restricted Boltzmann Machine (SVD-Init Adam Centered PCD-5)
         if cfg.run_rbm
             fprintf('\n--- %s RBM (%s) ---\n', upper(sname), drug);
             [W_rbm, a_rbm, b_rbm, H_rbm, rbm_sim] = analyze_rbm( ...
-                ev_use, cfg.num_hidden_units, cfg.rbm_epochs, 0.02, cfg.num_rbm_samples);
+                ev_use, cfg.num_hidden_units, cfg.rbm_epochs, 0.01, cfg.num_rbm_samples);
             res.rbm.(sname) = struct('W', W_rbm, 'a', a_rbm, 'b', b_rbm, 'H_probs', H_rbm, ...
                                      'v_sim', rbm_sim.v_sim, 'fc', rbm_sim.fc, ...
                                      'fc_cov', rbm_sim.fc_cov, 'js_pk', rbm_sim.js_pk, ...
                                      'mae_J', rbm_sim.mae_J, 'mae_rate', rbm_sim.mae_rate);
         end
 
-        % Directed Connectivity (Z-Scored, Savitzky-Golay, Ridge-CV DDC)
+        % Directed Connectivity (Z-Scored, Savitzky-Golay, Empirical/CV-tau Ridge DDC)
         if cfg.run_ddc
             fprintf('\n--- %s DDC (%s) ---\n', upper(sname), drug);
-            [W_ddc, F_sim, R2_ddc, MSE_ddc, gamma_ddc] = analyze_ddc( ...
+            [W_ddc, F_sim, R2_ddc, MSE_ddc, ddc_p] = analyze_ddc( ...
                 F_use, eff_fps, cfg.ddc_relu_thresh, cfg.ddc_tau, true);
             res.ddc.(sname) = struct('W', W_ddc, 'F_sim', F_sim, 'R2', R2_ddc, ...
-                                     'MSE', MSE_ddc, 'gamma', gamma_ddc);
+                                     'MSE', MSE_ddc, 'params', ddc_p);
         end
 
         % Exact Minimax Entropy Tree-Ising (Lynn et al., 2025) + Exact BP C(T) Sweep
@@ -224,7 +238,9 @@ for s = 1:numel(cfg.sessions)
                                              'delta_C', tr_th.delta_C, 'pdf_E', pdft, ...
                                              'bins', binst, 'edges', edgest, ...
                                              'T_grid', tr_th.T_grid, 'C_curve', tr_th.C_curve, ...
-                                             'T_star', tr_th.T_star, 'C_exact_T1', tr_th.C_exact_T1);
+                                             'C_indep_curve', tr_th.C_indep_curve, ...
+                                             'T_star', tr_th.T_star, 'T_star_excess', tr_th.T_star_excess, ...
+                                             'C_exact_T1', tr_th.C_exact_T1);
         end
     end
 
