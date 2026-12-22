@@ -1,70 +1,54 @@
-% plot_within_day_hierarchy.m
-function plot_within_day_hierarchy(results, sessions)
-    num_sessions = length(sessions);
-    figure('Name', 'Network Coactivity (Hierarchical)', 'Position', [100, 100, 1600, 1000]);
-    
-    % 1. Create Custom Red-White-Blue Diverging Colormap
-    % Blue = Negative Correlation (-1), White = Zero (0), Red = Positive Correlation (+1)
-    num_c = 256;
-    blue_to_white = [linspace(0, 1, num_c/2)', linspace(0, 1, num_c/2)', linspace(1, 1, num_c/2)'];
-    white_to_red  = [linspace(1, 1, num_c/2)', linspace(1, 0, num_c/2)', linspace(1, 0, num_c/2)'];
-    rwb_cmap = [blue_to_white; white_to_red];
-    
-    % 2. Set symmetrical color limits so White is strictly fixed at 0
-    clim_range = [-.1, .1]; 
-    % clim_range = [-15, 15]; 
-    
+function plot_within_day_hierarchy(results, sessions, matrix_type)
+% PLOT_WITHIN_DAY_HIERARCHY - Plots hierarchically sorted connectivity matrices
+% across Awake, Anesthesia, and Recovery states.
+%   matrix_type : 'ising' (default) | 'coactivity' | 'ddc' | 'tree'
+
+    if nargin < 3 || isempty(matrix_type), matrix_type = 'ising'; end
+    sessions = plot_utils.active_sessions(results, sessions);
+    if isempty(sessions), return; end
+
+    states = {'awake', 'anesth', 'recovery'};
+    state_titles = {'Awake', 'Anesth', 'Recov (6h)'};
+    num_sessions = numel(sessions);
+    cmap = plot_utils.rwb_cmap(256);
+
+    switch lower(matrix_type)
+        case 'ising'
+            cb_label = 'Ising J'; clim_range = [-0.1, 0.1];
+        case 'coactivity'
+            cb_label = 'Fisher Z'; clim_range = [-1, 1];
+        case 'ddc'
+            cb_label = 'DDC W'; clim_range = [-1, 1];
+        case 'tree'
+            cb_label = 'Tree Ising J'; clim_range = [-2, 2];
+        otherwise
+            error('Unknown matrix_type "%s".', matrix_type);
+    end
+
+    figure('Name', sprintf('Network Connectivity (%s, Hierarchical)', matrix_type), ...
+           'Position', [100, 100, 1500, 380 * num_sessions]);
+
     for s = 1:num_sessions
         drug = sessions{s};
-        
-        if strcmpi(drug, 'isoflurane') || strcmpi(drug, 'iso')
-            col = [0, 114, 177]/255; % Blue
-        elseif strcmpi(drug, 'keta')
-            col = [0, 159, 115]/255; % Green
-        elseif strcmpi(drug, 'MMF') || strcmpi(drug, 'mmf')
-            col = [214, 93, 0]/255;  % Orange
-        else
-            col = [0.2, 0.2, 0.2];
-        end
-        
-        % Pull matrices and the locked sorting index directly from results
-        % Z_aw = results.(drug).Z_awake;
-        % Z_an = results.(drug).Z_anesth;
-        % Z_rec = results.(drug).Z_recovery;
-
-        Z_aw = results.(drug).ising.awake.J;
-        Z_an = results.(drug).ising.anesth.J;
-        Z_rec = results.(drug).ising.recovery.J;
-
-        % Z_aw = results.(drug).ddc.awake.W;
-        % Z_an = results.(drug).ddc.anesth.W;
-        % Z_rec = results.(drug).ddc.recovery.W;
-
+        col  = plot_utils.drug_color(drug);
         sort_idx = results.(drug).sort_idx.network;
-        
-        % Awake
-        subplot(num_sessions, 3, (s-1)*3 + 1);
-        imagesc(Z_aw(sort_idx, sort_idx));
-        colormap(gca, rwb_cmap); clim(clim_range);
-        cb = colorbar; cb.Label.String = 'Ising J';
-        title(sprintf('%s: Awake', upper(drug)), 'Color', col);
-        axis square; set(gca, 'XTick', [], 'YTick', []);
-        
-        % Anesthesia
-        subplot(num_sessions, 3, (s-1)*3 + 2);
-        imagesc(Z_an(sort_idx, sort_idx));
-        colormap(gca, rwb_cmap); clim(clim_range);
-        cb = colorbar; cb.Label.String = 'Ising J';
-        title(sprintf('%s: Anesth', upper(drug)), 'Color', col);
-        axis square; set(gca, 'XTick', [], 'YTick', []);
-        
-        % Recovery
-        subplot(num_sessions, 3, (s-1)*3 + 3);
-        imagesc(Z_rec(sort_idx, sort_idx));
-        colormap(gca, rwb_cmap); clim(clim_range);
-        cb = colorbar; cb.Label.String = 'Ising J';
-        title(sprintf('%s: Recov (6h)', upper(drug)), 'Color', col);
-        axis square; set(gca, 'XTick', [], 'YTick', []);
+
+        for st = 1:3
+            state = states{st};
+            switch lower(matrix_type)
+                case 'ising',      M = results.(drug).ising.(state).J;
+                case 'coactivity', M = results.(drug).(['Z_' state]);
+                case 'ddc',        M = results.(drug).ddc.(state).W;
+                case 'tree',       M = results.(drug).ising_tree.(state).J;
+            end
+
+            subplot(num_sessions, 3, (s - 1) * 3 + st);
+            imagesc(M(sort_idx, sort_idx));
+            colormap(gca, cmap); clim(clim_range);
+            cb = colorbar; cb.Label.String = cb_label;
+            title(sprintf('%s: %s', upper(drug), state_titles{st}), 'Color', col);
+            axis square; set(gca, 'XTick', [], 'YTick', []);
+        end
     end
     drawnow;
 end

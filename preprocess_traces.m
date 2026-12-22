@@ -1,61 +1,69 @@
-% preprocess_traces.m
-function [F_clean, F0, keep_mask] = preprocess_traces(F, Fneu, iscell, neuropil_factor, frame_rate)
-    % PREPROCESS_TRACES - Cleans, normalizes, and filters Suite2p traces
-    
-    if nargin < 4 || isempty(neuropil_factor)
-        neuropil_factor = 0.7; 
-    end
-    
-    if nargin < 5 || isempty(frame_rate)
-        frame_rate = 30; 
-    end
+function [F_clean, F0, keep_mask, stat_clean] = preprocess_traces(F_or_dir, Fneu, iscell, neuropil_factor)
+% PREPROCESS_TRACES - Loads (optional), filters, and neuropil-corrects Suite2p traces.
+%
+% Usage:
+%   [F_clean, F0, keep_mask, stat_clean] = preprocess_traces(suite2p_dir, neuropil_factor)
+%   [F_clean, F0, keep_mask]             = preprocess_traces(F, Fneu, iscell, neuropil_factor)
 
-    % 1. Initial cell filter (if iscell is provided)
-    if ~isempty(iscell) && size(iscell, 1) == size(F, 1)
-        keep_mask = iscell(:, 1) == 1;
-    else
-        keep_mask = true(size(F, 1), 1);
-    end
-    
-    F = F(keep_mask, :);
-    Fneu = Fneu(keep_mask, :);
-    
-    % 2. Remove totally silent cells (flatlines)
-    % Check the standard deviation. A value near 0 means the cell is completely dead.
-    trace_std = std(F, 0, 2);
-    active_cells = trace_std > 1e-6; 
-    
-    if sum(~active_cells) > 0
-        fprintf('    [Preprocess] Dropping %d totally silent cell(s).\n', sum(~active_cells));
-        
-        F = F(active_cells, :);
-        Fneu = Fneu(active_cells, :);
-        
-        % Safely update the keep_mask to report back to the master script
-        idx_true = find(keep_mask);
-        keep_mask(idx_true(~active_cells)) = false;
-        
-        if isempty(iscell)
-            keep_mask = active_cells;
+    stat_clean = [];
+    if ischar(F_or_dir) || isstring(F_or_dir)
+        suite2p_dir = char(F_or_dir);
+        if nargin < 2 || isempty(Fneu), neuropil_factor = 0.7; else, neuropil_factor = Fneu; end
+
+        req_files = {'F.npy', 'Fneu.npy', 'iscell.npy'};
+        for k = 1:numel(req_files)
+            if ~isfile(fullfile(suite2p_dir, req_files{k}))
+                error('Required Suite2p file missing: %s', fullfile(suite2p_dir, req_files{k}));
+            end
         end
+
+        F = readNPY(fullfile(suite2p_dir, 'F.npy'));
+        Fneu = readNPY(fullfile(suite2p_dir, 'Fneu.npy'));
+        iscell = readNPY(fullfile(suite2p_dir, 'iscell.npy'));
+
+        if nargout >= 4
+            stat_path = fullfile(suite2p_dir, 'stat.npy');
+            if ~isfile(stat_path)
+                error('Required Suite2p file missing: %s', stat_path);
+            end
+            np = py.importlib.import_module('numpy');
+            stat_py_list = cell(np.load(stat_path, pyargs('allow_pickle', true)).tolist());
+        end
+    else
+        F = F_or_dir;
+        if nargin < 3, iscell = []; end
+        if nargin < 4 || isempty(neuropil_factor), neuropil_factor = 0.7; end
+        stat_py_list = [];
     end
 
-    % 3. Neuropil Subtraction
-    F_corr = F - (neuropil_factor * Fneu);
-    F0 = mean(F_corr, 2);
-    % F0(F0 < 1) = 1; 
-    
-    % 4. Native array division
-    % F_clean = (F_corr - F0) ./ F0;
-    % F_clean = F_corr - F0;
-    F_clean = F_corr;
-    
-    % 5. JOSSELYN ET AL. METHOD: Gaussian smoothing with sigma = 1 second
+    % 1. Initial ROI validity filter
+    if ~isempty(iscell) && size(iscell, 1) == size(F, 1)
+        valid_cells = iscell(:, 1) == 1;
+    else
+        valid_cells = true(size(F, 1), 1);
+    end
 
-    % HANDLED BY get_events_oasis:
+    F_valid = F(valid_cells, :);
+    Fneu_valid = Fneu(valid_cells, :);
 
-        % sigma_frames = frame_rate;
-        % window_size = max(5, round(5 * sigma_frames));
-        % 
-        % F_clean = smoothdata(F_clean, 2, 'gaussian', window_size);
+    % 2. Drop flatline / silent ROIs
+    active_cells = std(F_valid, 0, 2) > 1e-6;
+    if any(~active_cells)
+        fprintf('    [Preprocess] Dropping %d totally silent cell(s).\n', sum(~active_cells));
+    end
+
+    F_valid = F_valid(active_cells, :);
+    Fneu_valid = Fneu_valid(active_cells, :);
+
+    % keep_mask is relative to valid_cells (matching CASCADE spike_prob indexing)
+    keep_mask = active_cells;
+
+    if ~isempty(stat_py_list)
+        stat_valid = cellfun(@(x) struct(x), stat_py_list(valid_cells));
+        stat_clean = stat_valid(keep_mask);
+    end
+
+    % 3. Neuropil subtraction
+    F_clean = F_valid - (neuropil_factor * Fneu_valid);
+    F0 = mean(F_clean, 2);
 end

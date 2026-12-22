@@ -1,90 +1,44 @@
 function print_summary(results, sessions)
-    
-    for s = 1:length(sessions)
-        fprintf('\n\n')
+% PRINT_SUMMARY - Prints compact model validation and summary statistics per drug and state.
+
+    sessions = plot_utils.active_sessions(results, sessions);
+    states = {'awake', 'anesth', 'recovery'};
+    state_labels = {'AWAKE', 'DEEP ANESTHESIA', 'RECOVERY (6h)'};
+
+    for s = 1:numel(sessions)
         drug = sessions{s};
+        res  = results.(drug);
 
-        % AWAKE RESULTS
-        aw_ising_fc     = results.(drug).ising.awake.fc;
-        aw_ising_fc_m   = results.(drug).validation.awake.R_ee_mm;
-        aw_l            = results.(drug).ising.awake.params.lambda;
-        aw_b            = results.(drug).ising.awake.params.beta;
-        aw_rbm_fc       = results.(drug).rbm.awake.fc;
-        aw_rbm_J_er     = results.(drug).rbm.awake.mae_J;
-        aw_rbm_rate_er  = results.(drug).rbm.awake.mae_rate;
-        aw_C            = results.(drug).thermo.awake.C;
-        aw_ddc_R2       = results.(drug).ddc.awake.R2;
+        fprintf('\n============================================================\n');
+        fprintf(' DRUG: %s (N = %d neurons)\n', upper(drug), res.N);
+        fprintf('============================================================\n');
 
-        % DEEP SLEEP RESULTS
-        an_ising_fc     = results.(drug).ising.anesth.fc;
-        an_ising_fc_m   = results.(drug).validation.anesth.R_ee_mm;
-        an_l            = results.(drug).ising.anesth.params.lambda;
-        an_b            = results.(drug).ising.anesth.params.beta;
-        an_rbm_fc       = results.(drug).rbm.anesth.fc;
-        an_rbm_J_er     = results.(drug).rbm.anesth.mae_J;
-        an_rbm_rate_er  = results.(drug).rbm.anesth.mae_rate;
-        an_C            = results.(drug).thermo.anesth.C;
-        an_ddc_R2       = results.(drug).ddc.anesth.R2;
+        for st = 1:3
+            k = states{st};
+            fprintf('  [%s]\n', state_labels{st});
 
-        % RECOVERY RESULTS
-        rec_ising_fc    = results.(drug).ising.recovery.fc;
-        rec_ising_fc_m   = results.(drug).validation.recovery.R_ee_mm;
-        rec_l           = results.(drug).ising.recovery.params.lambda;
-        rec_b           = results.(drug).ising.recovery.params.beta;
-        rec_rbm_fc      = results.(drug).rbm.recovery.fc;
-        rec_rbm_J_er    = results.(drug).rbm.recovery.mae_J;
-        rec_rbm_rate_er = results.(drug).rbm.recovery.mae_rate;
-        rec_C           = results.(drug).thermo.recovery.C;
-        rec_ddc_R2       = results.(drug).ddc.recovery.R2;
-
-        fprintf('DRUG: %s\n', drug)
-        fprintf('   ISING MODEL (%s)...\n', drug)
-        fprintf('       --> AWAKE...\n')
-        fprintf('               --> F_c     = %.4f\n', aw_ising_fc)
-        fprintf('               --> F_c*    = %.4f\n', aw_ising_fc_m)
-        fprintf('               --> LAMBDA  = %.2f\n', aw_l)
-        fprintf('               --> BETA    = %.2f\n', aw_b)
-        fprintf('       --> DEEP ANESTHESIA...\n')
-        fprintf('               --> F_c     = %.4f\n', an_ising_fc)
-        fprintf('               --> F_c*    = %.4f\n', an_ising_fc_m)
-        fprintf('               --> LAMBDA  = %.2f\n', an_l)
-        fprintf('               --> BETA    = %.2f\n', an_b)
-        fprintf('       --> RECOVERY...\n')
-        fprintf('               --> F_c     = %.4f\n', rec_ising_fc)
-        fprintf('               --> F_c*    = %.4f\n', rec_ising_fc_m)
-        fprintf('               --> LAMBDA  = %.2f\n', rec_l)
-        fprintf('               --> BETA    = %.2f\n', rec_b)
-        fprintf('\n\n')
-        fprintf('   RBM MODEL (%s)...\n', drug)
-        fprintf('       --> AWAKE...\n')
-        fprintf('               --> F_c     (R)     = %.4f\n', aw_rbm_fc)
-        fprintf('               --> 2nd ER  (MoM)   = %.5f\n', aw_rbm_J_er)
-        fprintf('               --> 1st ER  (MoM)   = %.5f\n', aw_rbm_rate_er)
-        fprintf('       --> DEEP ANESTHESIA...\n')
-        fprintf('               --> F_c     (R)     = %.4f\n', an_rbm_fc)
-        fprintf('               --> 2nd ER  (MoM)   = %.5f\n', an_rbm_J_er)
-        fprintf('               --> 1st ER  (MoM)   = %.5f\n', an_rbm_rate_er)
-        fprintf('       --> RECOVERY...\n')
-        fprintf('               --> F_c     (R)     = %.4f\n', rec_rbm_fc)
-        fprintf('               --> 2nd ER  (MoM)   = %.5f\n', rec_rbm_J_er)
-        fprintf('               --> 1st ER  (MoM)   = %.5f\n', rec_rbm_rate_er)
-        fprintf('\n\n')
-        fprintf('   THERMODYNAMIC STATISTICS (%s)...\n', drug)
-        fprintf('       --> AWAKE...\n')
-        fprintf('               --> SPECIFIC HEAT   = %.4f\n', aw_C)
-        fprintf('       --> DEEP ANESTHESIA...\n')
-        fprintf('               --> SPECIFIC HEAT   = %.4f\n', an_C)
-        fprintf('       --> RECOVERY...\n')
-        fprintf('               --> SPECIFIC HEAT   = %.4f\n', rec_C)
-        fprintf('\n\n')
-        fprintf('   DYNAMICAL DIFFERENTIAL COVARIANCE STATISTICS (%s)...\n', drug)
-        fprintf('       --> AWAKE...\n')
-        fprintf('               --> R^2   = %.4f\n', aw_ddc_R2)
-        fprintf('       --> DEEP ANESTHESIA...\n')
-        fprintf('               --> R^2   = %.4f\n', an_ddc_R2)
-        fprintf('       --> RECOVERY...\n')
-        fprintf('               --> R^2   = %.4f\n', rec_ddc_R2)
-        
+            if isfield(res, 'ising') && isfield(res.ising, k)
+                fprintf('    Ising      : fc = %.4f | fc_indep = %.4f | lambda = %.3f | beta = %.2f\n', ...
+                    res.ising.(k).fc, res.validation.(k).R_ee_mm, ...
+                    res.ising.(k).params.lambda, res.ising.(k).params.beta);
+            end
+            if isfield(res, 'ising_tree') && isfield(res.ising_tree, k)
+                fprintf('    Tree-Ising : fc = %.4f\n', res.ising_tree.(k).fc);
+            end
+            if isfield(res, 'rbm') && isfield(res.rbm, k)
+                fprintf('    RBM        : fc = %.4f | Joint Err = %.5f | Rate Err = %.5f\n', ...
+                    res.rbm.(k).fc, res.rbm.(k).mae_J, res.rbm.(k).mae_rate);
+            end
+            if isfield(res, 'thermo') && isfield(res.thermo, k)
+                fprintf('    Thermo     : Specific Heat C = %.4f\n', res.thermo.(k).C);
+            end
+            if isfield(res, 'ddc') && isfield(res.ddc, k)
+                fprintf('    DDC        : R^2 = %.4f | MSE = %.4f\n', res.ddc.(k).R2, res.ddc.(k).MSE);
+            end
+            if isfield(res, 'avalanches') && isfield(res.avalanches, k)
+                fprintf('    Avalanches : count = %d | theta = %.2f\n', ...
+                    numel(res.avalanches.(k).sizes), res.avalanches.(k).theta);
+            end
+        end
     end
-
 end
