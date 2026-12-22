@@ -2,8 +2,8 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
 % ANALYZE_RBM - Trains a Centered Binary Restricted Boltzmann Machine using:
 %   1. Active-cell filtering (>= 3 events) to prevent silent-cell noise drowning
 %   2. SVD/PCA warm-start for W so hidden units immediately align with data modes
-%   3. Adam optimizer on mini-batch Centered PCD-5 with L1/L2 weight sparsity
-%   4. Jeffreys-smoothed visible rate floor and exact conversion to standard (W,a,b)
+%   3. Adam optimizer on mini-batch Centered PCD-5 with calibrated L2/L1 decay
+%   4. Final visible-bias calibration pass to tighten equilibrium firing rates
 
     if nargin < 2 || isempty(num_hidden), num_hidden = 10; end
     if nargin < 3 || isempty(max_epochs), max_epochs = 150; end
@@ -14,7 +14,6 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
     events = double(events > 0);
     [N_vis, T] = size(events);
 
-    % Jeffreys-smoothed baseline biases for all cells (exact for silent cells & init)
     event_counts = sum(events, 2);
     emp_rates    = (event_counts + 0.5) / (T + 1);
     a = log(emp_rates ./ (1 - emp_rates));
@@ -29,7 +28,7 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
         mu_v  = mean(V_act, 2);
         Vc    = V_act - mu_v;
 
-        % SVD/PCA warm-start for W_act to break W~0 saddle point on Epoch 0
+        % SVD/PCA warm-start for W_act
         [U, ~, ~] = svd(Vc, 'econ');
         k_svd = min([num_hidden, size(U, 2), N_act]);
         W_act = 0.05 * randn(N_act, num_hidden);
@@ -44,10 +43,9 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
         a_act = a(active_idx);
         mu_h  = mean(sigmoid(W_act' * Vc + b), 2);
 
-        % Centered PCD-5 + Adam hyperparameters
         batch_size = min(100, T);
         k_pcd      = 5;
-        l2_decay   = 1e-4;
+        l2_decay   = 1e-3; % Stronger L2 prevents W drift and stabilizes rates
         l1_decay   = 1e-4;
         nu_center  = 0.02;
         beta1 = 0.9; beta2 = 0.999; eps_a = 1e-8;
@@ -65,18 +63,16 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
 
         for epoch = 1:max_epochs
             perm = randperm(T);
-            lr = learning_rate / (1 + 0.005 * (epoch - 1));
+            lr = learning_rate / (1 + 0.008 * (epoch - 1));
 
             for start_idx = 1:batch_size:T
                 end_idx = min(start_idx + batch_size - 1, T);
                 V_pos = V_act(:, perm(start_idx:end_idx));
                 B = size(V_pos, 2);
 
-                % Positive phase (centered)
                 Vc_pos = V_pos - mu_v;
                 H_pos  = sigmoid(W_act' * Vc_pos + b);
 
-                % Persistent negative phase (k_pcd Gibbs steps)
                 for gs = 1:k_pcd
                     H_neg_p = sigmoid(W_act' * (V_neg - mu_v) + b);
                     H_neg_s = double(rand(num_hidden, n_chains) < H_neg_p);
@@ -85,14 +81,12 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
                 end
                 H_neg = sigmoid(W_act' * (V_neg - mu_v) + b);
 
-                % Centered gradients + L2/L1 weight regularization
                 grad_W = (Vc_pos * (H_pos - mu_h)') / B ...
                        - ((V_neg - mu_v) * (H_neg - mu_h)') / n_chains ...
                        - l2_decay * W_act - l1_decay * sign(W_act);
                 grad_a = mean(V_pos, 2) - mean(V_neg, 2);
                 grad_b = mean(H_pos, 2) - mean(H_neg, 2);
 
-                % Adam ascent step
                 step_t = step_t + 1;
                 bc1 = 1 - beta1^step_t;
                 bc2 = 1 - beta2^step_t;
@@ -109,7 +103,6 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
                 vb = beta2 * vb + (1 - beta2) * (grad_b.^2);
                 b = b + lr * (mb / bc1) ./ (sqrt(vb / bc2) + eps_a);
 
-                % Energy-preserving hidden centering offset update
                 mu_h_new = (1 - nu_center) * mu_h + nu_center * mean(H_pos, 2);
                 a_act = a_act + W_act * (mu_h_new - mu_h);
                 mu_h  = mu_h_new;
@@ -124,9 +117,23 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
             end
         end
 
-        % Exact conversion from centered (W_act, a_act, b, mu_v, mu_h) -> standard RBM
+        % Exact conversion from centered -> standard uncentered RBM parameters
         a_act = a_act - W_act * mu_h;
         b     = b - W_act' * mu_v;
+
+        % Final visible-bias calibration pass (holds W and b fixed to match equilibrium rates)
+        n_cal = 200;
+        V_cal = double(rand(N_act, n_cal) < mu_v);
+        for cal_it = 1:15
+            for gs = 1:10
+                H_cal = double(rand(num_hidden, n_cal) < sigmoid(W_act' * V_cal + b));
+                V_cal = double(rand(N_act, n_cal)      < sigmoid(W_act * H_cal + a_act));
+            end
+            rate_sim = mean(V_cal, 2);
+            % Log-odds step gently matches empirical firing rates without distorting W
+            a_act = a_act + 0.5 * (log((mu_v + 1e-4) ./ (1 - mu_v + 1e-4)) ...
+                                 - log((rate_sim + 1e-4) ./ (1 - rate_sim + 1e-4))) * 0.25;
+        end
 
         W(active_idx, :) = W_act;
         a(active_idx)    = a_act;

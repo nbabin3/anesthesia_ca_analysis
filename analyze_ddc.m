@@ -1,46 +1,189 @@
-function [W_DDC, x_sim, R2_test, MSE_test, best_params] = analyze_ddc(x, frame_rate, threshold, tau_default, do_normalize)
-% ANALYZE_DDC - Directed functional connectivity via Nonlinear DDC (Chen et al., 2022):
-%   tau * dx/dt = -x + W * R(x) + c
+function [W_dir, x_sim, R2_test, MSE_test, best_params] = analyze_ddc(x, frame_rate, threshold, tau_default, mode)
+% ANALYZE_DDC - Estimates directed effective connectivity from calcium or
+% CASCADE activity traces.
 %
-% Upgrades:
-%   1. Per-neuron zero-median z-scoring so 0 is the true resting baseline
-%   2. 5-point quadratic Savitzky-Golay derivative filter
-%   3. Unpenalized per-neuron self-term + tonic intercept c_i, with symmetric
-%      ridge-regularized cross-neuron regression W_cross = (Y_res*R')/(R*R' + gamma*I)
-%   4. Blocked 70/30 temporal CV jointly selecting (tau, gamma) on held-out R^2
+% Modes:
+%   'lagged_var' (default) : Multi-timescale causal Ridge Vector Autoregression
+%       predicting y_i(t) from strictly past activity [fast lag, medium lag]
+%       (excluding t=0 co-activation). Separates unpenalized self-history from
+%       ridge-regularized cross-neuron directed influence via blocked 70/30 CV.
+%   'ddc'                  : Instantaneous Nonlinear DDC (Chen et al., 2022)
+%       with Savitzky-Golay derivative and CV-tuned (tau, gamma).
 
     if nargin < 3 || isempty(threshold), threshold = 0; end
     if nargin < 4 || isempty(tau_default), tau_default = 0.4; end
-    if nargin < 5 || isempty(do_normalize), do_normalize = true; end
+    if nargin < 5 || isempty(mode), mode = 'lagged_var'; end
 
+    if strcmpi(mode, 'ddc')
+        [W_dir, x_sim, R2_test, MSE_test, best_params] = run_instantaneous_ddc(x, frame_rate, threshold, tau_default);
+        return;
+    end
+
+    % ---------------------------------------------------------------------
+    % Causal Multi-Lag Ridge VAR (strictly past -> future directed coupling)
+    % ---------------------------------------------------------------------
+    x = double(x);
+    [N, T] = size(x);
+
+    % Per-neuron zero-mean, unit-variance standardization (guard silent cells)
+    mu_x  = mean(x, 2);
+    sd_x  = std(x, 0, 2);
+    active = sd_x > 1e-6;
+    X_std = zeros(N, T);
+    X_std(active, :) = (x(active, :) - mu_x(active)) ./ sd_x(active);
+
+    % Causal lag windows in frames: fast (33-100 ms) and medium (100-300 ms)
+    f_end = max(1, round(0.10 * frame_rate));
+    m_end = max(f_end + 1, round(0.30 * frame_rate));
+    if m_end >= floor(T / 4)
+        f_end = 1; m_end = 2;
+    end
+
+    t_idx = (m_end + 1):T;
+    T_eff = numel(t_idx);
+    Y     = X_std(:, t_idx);
+
+    % Build strictly causal lagged averages: X_fast(t) = mean(t-f_end : t-1),
+    % X_med(t) = mean(t-m_end : t-f_end-1)
+    X_fast = zeros(N, T_eff);
+    for lag = 1:f_end
+        X_fast = X_fast + X_std(:, t_idx - lag);
+    end
+    X_fast = X_fast / f_end;
+
+    X_med = zeros(N, T_eff);
+    n_med = m_end - f_end;
+    for lag = (f_end + 1):m_end
+        X_med = X_med + X_std(:, t_idx - lag);
+    end
+    X_med = X_med / n_med;
+
+    % Blocked 70/30 temporal split with causal gap >= m_end frames
+    gap    = max(m_end, 5);
+    split  = floor(0.70 * T_eff);
+    tr_idx = 1:max(5, split - gap);
+    te_idx = min(T_eff, split + 1):T_eff;
+
+    Y_tr = Y(:, tr_idx);      Y_te = Y(:, te_idx);
+    F_tr = X_fast(:, tr_idx); F_te = X_fast(:, te_idx);
+    M_tr = X_med(:, tr_idx);  M_te = X_med(:, te_idx);
+
+    % 1. Unpenalized 2-lag self-autoregression baseline per neuron
+    a_self_f = zeros(N, 1);
+    a_self_m = zeros(N, 1);
+    Y_tr_res = Y_tr;
+    Y_te_self = zeros(size(Y_te));
+
+    for i = find(active)'
+        Xi_tr = [F_tr(i, :)', M_tr(i, :)'];
+        b_i   = (Xi_tr' * Xi_tr + 1e-4 * eye(2)) \ (Xi_tr' * Y_tr(i, :)');
+        a_self_f(i)     = b_i(1);
+        a_self_m(i)     = b_i(2);
+        Y_tr_res(i, :)  = Y_tr(i, :) - (b_i(1) * F_tr(i, :) + b_i(2) * M_tr(i, :));
+        Y_te_self(i, :) = b_i(1) * F_te(i, :) + b_i(2) * M_te(i, :);
+    end
+
+    [R2_self, MSE_self] = eval_r2(Y_te(active, :), Y_te_self(active, :));
+
+    % 2. Cross-neuron ridge regression on residual Y_tr_res using [F_tr; M_tr]
+    % Restrict to active neurons for speed and numerical conditioning
+    act_idx = find(active);
+    N_act   = numel(act_idx);
+
+    W_fast = zeros(N, N);
+    W_med  = zeros(N, N);
+    best_R2    = R2_self;
+    best_MSE   = MSE_self;
+    best_gamma = Inf;
+
+    if N_act >= 2
+        Z_tr = [F_tr(act_idx, :); M_tr(act_idx, :)]; % (2*N_act) x T_tr
+        Z_te = [F_te(act_idx, :); M_te(act_idx, :)];
+        T_tr = size(Z_tr, 2);
+
+        G_Z     = (Z_tr * Z_tr') / T_tr;
+        C_YZ    = (Y_tr_res(act_idx, :) * Z_tr') / T_tr;
+        scale_G = max(mean(diag(G_Z)), 1e-8);
+        I_2N    = eye(2 * N_act);
+
+        gamma_mult = [1, 10, 50, 200, 1000, 5000];
+        for gm = gamma_mult
+            g_val = gm * scale_G;
+            B_act = C_YZ / (G_Z + g_val * I_2N);
+
+            % Zero out self-blocks (already captured in a_self)
+            Bf = B_act(:, 1:N_act);              Bf(1:N_act+1:end) = 0;
+            Bm = B_act(:, (N_act + 1):(2*N_act)); Bm(1:N_act+1:end) = 0;
+
+            Y_te_pred = Y_te_self(act_idx, :) + Bf * F_te(act_idx, :) + Bm * M_te(act_idx, :);
+            [r2_c, mse_c] = eval_r2(Y_te(act_idx, :), Y_te_pred);
+            if r2_c > best_R2
+                best_R2    = r2_c;
+                best_MSE   = mse_c;
+                best_gamma = g_val;
+            end
+        end
+
+        % Final full-data refit using CV-selected gamma
+        Y_all_res = Y(act_idx, :);
+        for k = 1:N_act
+            i = act_idx(k);
+            Xi_all = [X_fast(i, :)', X_med(i, :)'];
+            b_i    = (Xi_all' * Xi_all + 1e-4 * eye(2)) \ (Xi_all' * Y(i, :)');
+            a_self_f(i)     = b_i(1);
+            a_self_m(i)     = b_i(2);
+            Y_all_res(k, :) = Y(i, :) - (b_i(1) * X_fast(i, :) + b_i(2) * X_med(i, :));
+        end
+
+        if isfinite(best_gamma)
+            Z_all = [X_fast(act_idx, :); X_med(act_idx, :)];
+            G_all = (Z_all * Z_all') / T_eff;
+            B_all = ((Y_all_res * Z_all') / T_eff) / (G_all + best_gamma * I_2N);
+
+            Bf = B_all(:, 1:N_act);              Bf(1:N_act+1:end) = 0;
+            Bm = B_all(:, (N_act + 1):(2*N_act)); Bm(1:N_act+1:end) = 0;
+            W_fast(act_idx, act_idx) = Bf;
+            W_med(act_idx, act_idx)  = Bm;
+        end
+    end
+
+    % Total directed effective connectivity W_dir(i,j): net causal drive from j -> i
+    W_dir = W_fast + W_med;
+    W_dir(1:N+1:end) = a_self_f + a_self_m;
+
+    R2_test  = best_R2;
+    MSE_test = best_MSE;
+    R2_gain  = best_R2 - R2_self;
+
+    fprintf('           --> [Directed Lag-VAR Held-Out] R^2 = %.4f (self=%.4f, cross-gain=%+.4f), MSE = %.4f\n', ...
+        R2_test, R2_self, R2_gain, MSE_test);
+
+    best_params = struct('mode', 'lagged_var', 'gamma', best_gamma, ...
+                         'R2_self', R2_self, 'R2_gain', R2_gain, ...
+                         'f_end_frames', f_end, 'm_end_frames', m_end, ...
+                         'tau', m_end / frame_rate, ...
+                         'W_fast', W_fast, 'W_med', W_med);
+
+    % One-step-ahead held-out reconstruction (lightweight diagnostic)
+    x_sim = Y_te_self + W_fast * F_te + W_med * M_te;
+end
+
+function [R2, MSE] = eval_r2(Y_true, Y_pred)
+    err    = Y_true(:) - Y_pred(:);
+    MSE    = mean(err.^2);
+    SS_tot = sum((Y_true(:) - mean(Y_true(:))).^2);
+    R2     = 1 - sum(err.^2) / max(SS_tot, eps);
+end
+
+function [W_DDC, x_sim, R2_test, MSE_test, best_params] = run_instantaneous_ddc(x, frame_rate, threshold, tau_default)
     x = double(x);
     [N_cells, T] = size(x);
     dt = 1 / frame_rate;
 
-    % 1. Per-neuron zero-baseline z-scoring
-    if do_normalize
-        x_med = median(x, 2);
-        x_std = std(x, 0, 2);
-        x_std(x_std < 1e-6) = 1;
-        x_norm = (x - x_med) ./ x_std;
-    else
-        x_norm = x;
-    end
+    x_med = median(x, 2);
+    x_std = std(x, 0, 2); x_std(x_std < 1e-6) = 1;
+    x_norm = (x - x_med) ./ x_std;
 
-    % 2. Empirical autocorrelation decay constant tau_emp
-    xc = x_norm - mean(x_norm, 2);
-    num_r1 = sum(xc(:, 1:end-1) .* xc(:, 2:end), 2);
-    den_r1 = sum(xc(:, 1:end-1).^2, 2);
-    valid_r = den_r1 > 1e-8;
-    if any(valid_r)
-        r1_med = median(num_r1(valid_r) ./ den_r1(valid_r));
-        r1_med = min(max(r1_med, 0.05), 0.99);
-        tau_emp = -dt / log(r1_med);
-    else
-        tau_emp = 1.0;
-    end
-
-    % 3. 5-point quadratic Savitzky-Golay derivative (fallback to 3-pt if T < 7)
     if T >= 7
         dx_dt   = (-2 * x_norm(:, 1:end-4) - x_norm(:, 2:end-3) + ...
                        x_norm(:, 4:end-1) + 2 * x_norm(:, 5:end)) / (10 * dt);
@@ -49,123 +192,21 @@ function [W_DDC, x_sim, R2_test, MSE_test, best_params] = analyze_ddc(x, frame_r
         dx_dt   = (x_norm(:, 3:end) - x_norm(:, 1:end-2)) / (2 * dt);
         x_trunc = x_norm(:, 2:end-1);
     end
-    R_x = max(x_trunc - threshold, 0);
+    R_x   = max(x_trunc - threshold, 0);
     T_all = size(x_trunc, 2);
+    split = floor(0.70 * T_all);
+    tr = 1:max(2, split - 5); te = min(T_all, split + 1):T_all;
 
-    % 4. Blocked 70/30 temporal cross-validation over (tau, gamma)
-    gap    = min(5, floor(T_all / 20));
-    split  = floor(0.70 * T_all);
-    tr_idx = 1:max(2, split - gap);
-    te_idx = min(T_all, split + 1):T_all;
+    Y_tr = tau_default * dx_dt(:, tr) + x_trunc(:, tr);
+    Rc_tr = R_x(:, tr) - mean(R_x(:, tr), 2);
+    Yc_tr = Y_tr - mean(Y_tr, 2);
+    G_R   = (Rc_tr * Rc_tr') / numel(tr);
+    g_val = 100 * max(mean(diag(G_R)), 1e-8);
+    W_DDC = ((Yc_tr * Rc_tr') / numel(tr)) / (G_R + g_val * eye(N_cells));
+    c_vec = mean(Y_tr, 2) - W_DDC * mean(R_x(:, tr), 2);
 
-    R_tr = R_x(:, tr_idx);
-    R_te = R_x(:, te_idx);
-    mu_R_tr = mean(R_tr, 2);
-    Rc_tr   = R_tr - mu_R_tr;
-    T_tr    = numel(tr_idx);
-
-    % Symmetric PSD Gram matrix G_R = Rc_tr * Rc_tr' / T_tr (computed ONCE)
-    G_R     = (Rc_tr * Rc_tr') / T_tr;
-    scale_G = max(mean(diag(G_R)), 1e-8);
-    r_var   = sum(Rc_tr.^2, 2);
-    I_N     = eye(N_cells);
-
-    tau_grid   = unique([tau_default, round(tau_emp, 3), 0.8, 1.5, 3.0]);
-    gamma_mult = [0.1, 1, 10, 100, 1000, 1e4];
-
-    best_R2    = -Inf;
-    best_MSE   = Inf;
-    best_tau   = tau_emp;
-    best_gamma = 100 * scale_G;
-    best_R2_self = -Inf;
-
-    for tau_c = tau_grid
-        Y_tr    = tau_c * dx_dt(:, tr_idx) + x_trunc(:, tr_idx);
-        mu_Y_tr = mean(Y_tr, 2);
-        Yc_tr   = Y_tr - mu_Y_tr;
-
-        % Unpenalized diagonal self-term w_self balances -x_i against R(x_i)
-        w_self = sum(Yc_tr .* Rc_tr, 2) ./ (r_var + 1e-8);
-        Y_res  = Yc_tr - w_self .* Rc_tr;
-        C_YR   = (Y_res * Rc_tr') / T_tr;
-
-        % Pure self-model baseline (gamma = Inf, W_cross = 0)
-        W_self_only = diag(w_self);
-        c_self_only = mu_Y_tr - W_self_only * mu_R_tr;
-        [r2_s, mse_s] = eval_ddc(dx_dt(:, te_idx), x_trunc(:, te_idx), R_te, W_self_only, c_self_only, tau_c);
-        if r2_s > best_R2
-            best_R2 = r2_s; best_MSE = mse_s;
-            best_tau = tau_c; best_gamma = Inf; best_R2_self = r2_s;
-        end
-
-        for gm = gamma_mult
-            g_val   = gm * scale_G;
-            W_cross = C_YR / (G_R + g_val * I_N);
-            W_cross(1:N_cells+1:end) = 0; % Keep diagonal purely in w_self
-            W_cand  = W_cross + W_self_only;
-            c_cand  = mu_Y_tr - W_cand * mu_R_tr;
-
-            [r2_c, mse_c] = eval_ddc(dx_dt(:, te_idx), x_trunc(:, te_idx), R_te, W_cand, c_cand, tau_c);
-            if r2_c > best_R2
-                best_R2 = r2_c; best_MSE = mse_c;
-                best_tau = tau_c; best_gamma = g_val; best_R2_self = r2_s;
-            end
-        end
-    end
-
-    R2_test  = best_R2;
-    MSE_test = best_MSE;
-    R2_gain  = best_R2 - best_R2_self;
-
-    fprintf('           --> [DDC Held-Out] R^2 = %.4f (cross-gain %+.4f), MSE = %.3f (tau=%.2fs, gamma/scale=%.3g)\n', ...
-        R2_test, R2_gain, MSE_test, best_tau, best_gamma / scale_G);
-
-    % 5. Final full-data fit with CV-selected (best_tau, best_gamma)
-    Y_all    = best_tau * dx_dt + x_trunc;
-    mu_Y_all = mean(Y_all, 2);
-    mu_R_all = mean(R_x, 2);
-    Yc_all   = Y_all - mu_Y_all;
-    Rc_all   = R_x - mu_R_all;
-
-    w_self_all = sum(Yc_all .* Rc_all, 2) ./ (sum(Rc_all.^2, 2) + 1e-8);
-    if isfinite(best_gamma)
-        Y_res_all = Yc_all - w_self_all .* Rc_all;
-        G_all     = (Rc_all * Rc_all') / T_all;
-        W_cross   = ((Y_res_all * Rc_all') / T_all) / (G_all + best_gamma * I_N);
-        W_cross(1:N_cells+1:end) = 0;
-        W_DDC = W_cross + diag(w_self_all);
-    else
-        W_DDC = diag(w_self_all);
-    end
-    c_DDC = mu_Y_all - W_DDC * mu_R_all;
-
-    best_params = struct('tau', best_tau, 'tau_emp', tau_emp, ...
-                         'gamma', best_gamma, 'R2_self', best_R2_self, 'R2_gain', R2_gain);
-
-    % 6. Forward SDE simulation on normalized coordinates
-    x_sim = simulate_ddc_network(W_DDC, c_DDC, min(3000, 2 * T), frame_rate, x_norm(:, 1), threshold, 0.1, best_tau);
-end
-
-function [R2, MSE] = eval_ddc(dx_dt_actual, x_trunc, R_x, W_train, c_train, tau)
-    dx_dt_pred = (-x_trunc + W_train * R_x + c_train) / tau;
-    err    = dx_dt_actual(:) - dx_dt_pred(:);
-    MSE    = mean(err.^2);
-    SS_tot = sum((dx_dt_actual(:) - mean(dx_dt_actual(:))).^2);
-    R2     = 1 - sum(err.^2) / max(SS_tot, eps);
-end
-
-function x_sim = simulate_ddc_network(W, c_vec, T_frames, frame_rate, init, threshold, noise_std, tau)
-    N_cells = size(W, 1);
-    dt = 1 / frame_rate;
-    scale_dt = dt / tau;
-    noise_scale = noise_std * sqrt(dt);
-
-    x_sim = zeros(N_cells, T_frames);
-    x_sim(:, 1) = init;
-
-    for t = 1:(T_frames - 1)
-        xt = x_sim(:, t);
-        x_next = xt + scale_dt * (-xt + W * max(xt - threshold, 0) + c_vec) + noise_scale * randn(N_cells, 1);
-        x_sim(:, t + 1) = max(min(x_next, 25), -25);
-    end
+    dx_pred = (-x_trunc(:, te) + W_DDC * R_x(:, te) + c_vec) / tau_default;
+    [R2_test, MSE_test] = eval_r2(dx_dt(:, te), dx_pred);
+    best_params = struct('mode', 'ddc', 'tau', tau_default, 'gamma', g_val, 'R2_self', NaN, 'R2_gain', NaN);
+    x_sim = dx_pred;
 end

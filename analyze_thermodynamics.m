@@ -69,13 +69,17 @@ function [E_time_series, specific_heat, energy_pdf, energy_bins, energy_bin_edge
                     C_indep_curve(k) = indep_specific_heat(h_ind, bk);
                 end
                 [~, pk_idx]   = max(C_curve);
-                [~, pk_ex_id] = max(C_curve - C_indep_curve);
+                [max_ex, pk_ex_id] = max(C_curve - C_indep_curve);
 
                 extra.T_grid        = T_grid;
                 extra.C_curve       = C_curve;
                 extra.C_indep_curve = C_indep_curve;
                 extra.T_star        = T_grid(pk_idx);
-                extra.T_star_excess = T_grid(pk_ex_id);
+                if max_ex > 1e-3
+                    extra.T_star_excess = T_grid(pk_ex_id);
+                else
+                    extra.T_star_excess = NaN;
+                end
 
                 lz_p1 = tree_logZ(h, J, tree_edges, 1.0 + db);
                 lz_01 = tree_logZ(h, J, tree_edges, 1.0);

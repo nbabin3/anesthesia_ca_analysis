@@ -1,11 +1,11 @@
 function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_ee_mm, ee, ss, mm, metrics] = analyze_ising_model(events, stat, lambda_space, do_grid_search, num_samples)
 % ANALYZE_ISING_MODEL - Estimates a sparse symmetric pairwise Ising model via
-% Two-Stage Elastic-Net + Debiased Pseudolikelihood Maximization (PLM):
-%   Stage 1: Accelerated proximal gradient (FISTA) with L1 + L2 regularization
-%            to identify true coupling support while zeroing noisy pairs.
-%   Stage 2: L-BFGS refit restricted to the sparse support (light L2) to
-%            remove L1 shrinkage bias on surviving couplings.
-% Hyperparameters are selected via blocked 70/30 temporal cross-validation.
+% Top-K Mutual-Information Constrained Pseudolikelihood Maximization (PLM).
+%
+% Restricts candidate edges to the union of the Maximum Spanning Tree and each
+% neuron's top-K highest mutual-information neighbors (K in {4, 8, 16}, plus
+% full dense graph when N_active <= 40), bridging exact Tree-Ising (K~2) to
+% loopy sparse graphs while avoiding O(N^2) overfitting on finite recordings.
 
     if nargin < 3 || isempty(lambda_space), lambda_space = 100; end
     if nargin < 4 || isempty(do_grid_search), do_grid_search = false; end
@@ -20,107 +20,86 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
     W(1:N_cells+1:end) = 0;
     spatial_prior = W;
 
-    % 2. Identify active cells (>= 3 events) to prevent silent-cell noise/divergence
+    % 2. Identify active cells (>= 3 events) to prevent silent-cell noise
     event_counts = sum(events, 2);
     active_idx   = find(event_counts >= 3);
     N_act        = numel(active_idx);
 
-    % Jeffreys-smoothed analytical baseline biases (exact for silent cells & init)
     p_smooth = (event_counts + 0.5) / (T + 1);
     h_vector = atanh(2 * p_smooth - 1) / beta;
     J_matrix = zeros(N_cells, N_cells);
 
-    best_l1      = 0;
-    best_l2      = 0.01;
-    best_sp      = 0;
-    best_debias  = false;
-    nnz_edges    = 0;
-    total_edges  = max(1, N_act * (N_act - 1) / 2);
+    best_K      = 0;
+    best_l2     = 0.02;
+    best_sp     = 0;
+    nnz_edges   = 0;
+    total_edges = max(1, N_act * (N_act - 1) / 2);
 
     if N_act >= 2
-        S_act  = 2 * double(events(active_idx, :) > 0) - 1;
-        W_act  = W(active_idx, active_idx);
-        h_init = h_vector(active_idx);
+        ev_act  = double(events(active_idx, :) > 0);
+        S_act   = 2 * ev_act - 1;
+        W_act   = W(active_idx, active_idx);
+        h_init  = h_vector(active_idx);
         tri_act = triu(true(N_act), 1);
 
         T_tr = min(T - 1, max(10, floor(0.70 * T)));
         S_tr = S_act(:, 1:T_tr);
         S_te = S_act(:, (T_tr + 1):end);
 
-        % Candidate L1 sparsity grid + dense L2 baseline (for small N_act like MMF anesth)
-        lambdas_L1 = [0.002, 0.006, 0.015, 0.04];
-        if do_grid_search
-            lambdas_sp = [0, 0.01, 0.05];
-        else
-            lambdas_sp = 0;
+        % Compute MI matrix on training block ONLY (no test-set leakage!)
+        I_tr    = compute_mi_matrix(ev_act(:, 1:T_tr));
+        tree_tr = prim_mst_mask(I_tr);
+
+        % Candidate degree budgets K (plus full graph for small active populations)
+        K_grid = [4, 8, 16];
+        K_grid = K_grid(K_grid < N_act);
+        if N_act <= 40 || isempty(K_grid)
+            K_grid = unique([K_grid, N_act - 1]);
         end
-        base_l2  = 0.01;
-        refit_l2 = 0.005;
+        l2_grid = [0.005, 0.02, 0.08];
+        if do_grid_search
+            sp_grid = [0, 0.01, 0.05];
+        else
+            sp_grid = 0;
+        end
 
         best_val_nll = Inf;
-        fprintf('    Sparse PLM Cross-Validation (N_active=%d/%d, T=%d)...\n', N_act, N_cells, T);
+        fprintf('    Top-K MI PLM Cross-Validation (N_active=%d/%d, T=%d)...\n', N_act, N_cells, T);
 
-        % Dense L2 baseline candidate (especially effective when N_act << T)
-        dense_l2_grid = [0.005, 0.05, 0.5];
-        if N_act > 100
-            dense_l2_grid = [0.1, 0.5, 2.0];
-        end
-        for l2_d = dense_l2_grid
-            [h_tr, J_tr] = fit_plm_lbfgs_support(S_tr, W_act, h_init, find(tri_act), beta, l2_d, 0, 50);
-            val_nll = eval_plm_nll(S_te, h_tr, J_tr, beta);
-            if val_nll < best_val_nll
-                best_val_nll = val_nll;
-                best_l1 = 0; best_l2 = l2_d; best_sp = 0; best_debias = false;
-            end
-        end
-
-        % Sparse Elastic-Net (L1 + L2) + optional Stage-2 Debiased Refit
-        for l1 = lambdas_L1
-            for lsp = lambdas_sp
-                [h_tr, J_tr] = fit_plm_fista(S_tr, W_act, h_init, beta, l1, base_l2, lsp, 60);
-                val_nll = eval_plm_nll(S_te, h_tr, J_tr, beta);
-                if val_nll < best_val_nll
-                    best_val_nll = val_nll;
-                    best_l1 = l1; best_l2 = base_l2; best_sp = lsp; best_debias = false;
-                end
-
-                % Stage-2 Debiased refit on nonzero support (if non-empty and reasonably sparse)
-                supp = find(tri_act & (abs(J_tr) > 1e-5));
-                if ~isempty(supp) && numel(supp) < 0.4 * total_edges
-                    [h_db, J_db] = fit_plm_lbfgs_support(S_tr, W_act, h_tr, supp, beta, refit_l2, lsp, 40);
-                    val_db = eval_plm_nll(S_te, h_db, J_db, beta);
-                    if val_db < best_val_nll
-                        best_val_nll = val_db;
-                        best_l1 = l1; best_l2 = refit_l2; best_sp = lsp; best_debias = true;
+        for K = K_grid
+            supp_tr = build_topk_support(I_tr, tree_tr, K, tri_act);
+            for l2 = l2_grid
+                for lsp = sp_grid
+                    [h_tr, J_tr] = fit_plm_lbfgs_support(S_tr, W_act, h_init, supp_tr, beta, l2, lsp, 60);
+                    val_nll = eval_plm_nll(S_te, h_tr, J_tr, beta);
+                    if val_nll < best_val_nll
+                        best_val_nll = val_nll;
+                        best_K  = K;
+                        best_l2 = l2;
+                        best_sp = lsp;
                     end
                 end
             end
         end
 
-        % Final full-data fit using winning sparse/debiased configuration
-        if best_l1 > 0
-            [h_act, J_act] = fit_plm_fista(S_act, W_act, h_init, beta, best_l1, base_l2, best_sp, 100);
-            if best_debias
-                supp = find(tri_act & (abs(J_act) > 1e-5));
-                if ~isempty(supp)
-                    [h_act, J_act] = fit_plm_lbfgs_support(S_act, W_act, h_act, supp, beta, best_l2, best_sp, 60);
-                end
-            end
-        else
-            [h_act, J_act] = fit_plm_lbfgs_support(S_act, W_act, h_init, find(tri_act), beta, best_l2, best_sp, 80);
-        end
+        % Final full-data fit on Top-K* MI + MST support
+        I_all    = compute_mi_matrix(ev_act);
+        tree_all = prim_mst_mask(I_all);
+        supp_all = build_topk_support(I_all, tree_all, best_K, tri_act);
 
-        nnz_edges = sum(abs(J_act(tri_act)) > 1e-5);
+        [h_act, J_act] = fit_plm_lbfgs_support(S_act, W_act, h_init, supp_all, beta, best_l2, best_sp, 100);
+        nnz_edges = numel(supp_all);
+
         h_vector(active_idx)             = h_act;
         J_matrix(active_idx, active_idx) = J_act;
 
-        fprintf('      -> Selected L1=%.4f, L2=%.4f (Debiased=%d) | Active Edges=%d/%d (%.1f%%) | Val NLL=%.4f\n', ...
-            best_l1, best_l2, best_debias, nnz_edges, total_edges, 100 * nnz_edges / total_edges, best_val_nll);
+        fprintf('      -> Selected Top-K=%d, L2=%.4f, sp=%.3f | Edges=%d/%d (%.1f%%) | Val NLL=%.4f\n', ...
+            best_K, best_l2, best_sp, nnz_edges, total_edges, 100 * nnz_edges / total_edges, best_val_nll);
     else
         fprintf('    [Ising] Fewer than 2 active cells (>=3 events); using independent model.\n');
     end
 
-    % 3. Single equilibrium Gibbs MCMC validation
+    % 3. Equilibrium Gibbs MCMC validation
     [S_sim, ss, fc, metrics] = simulate_ising_mcmc(J_matrix, h_vector, beta, events, num_samples);
 
     m  = mean(events, 2);
@@ -130,75 +109,76 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
     R_ee_mm = metrics.fc_indep;
     R_ee_ss = metrics.fc;
 
-    best_params = struct('lambda', best_sp, 'lambda_L1', best_l1, 'lambda_L2', best_l2, ...
-                         'debiased', best_debias, 'beta', beta, 'n_active', N_act, ...
+    best_params = struct('lambda', best_sp, 'top_K', best_K, 'lambda_L2', best_l2, ...
+                         'beta', beta, 'n_active', N_act, ...
                          'nnz_edges', nnz_edges, 'edge_density', nnz_edges / total_edges, ...
                          'fc_cov', metrics.fc_cov, 'js_pk', metrics.js_pk);
 end
 
 % -------------------------------------------------------------------------
-% Stage 1: Elastic-Net Symmetric PLM via FISTA with Adaptive Restart
+% Top-K Mutual Information + MST Graph Construction
 % -------------------------------------------------------------------------
-function [h, J] = fit_plm_fista(S, W, h_init, beta, lam_l1, lam_l2, lam_sp, max_iter)
-    N = size(S, 1);
-    supp_idx = find(triu(true(N), 1));
-    n_pairs  = numel(supp_idx);
+function I_mat = compute_mi_matrix(ev)
+    [N, T] = size(ev);
+    eps_v = 1e-6;
+    m  = min(max(mean(ev, 2), eps_v), 1 - eps_v);
+    C  = (ev * ev') / T;
+    m0 = 1 - m;
 
-    x = [h_init(:); zeros(n_pairs, 1)];
-    y = x;
-    t_fista = 1.0;
-    step    = 0.5;
+    p11 = max(C, eps_v);
+    p10 = max(m - C, eps_v);
+    p01 = max(m' - C, eps_v);
+    p00 = max(1 - m - m' + C, eps_v);
 
-    for iter = 1:max_iter
-        [fy, gy] = plm_obj_grad_support(y, S, W, supp_idx, N, beta, lam_l2, lam_sp);
+    I_mat = p11 .* log(p11 ./ (m * m'))  ...
+          + p10 .* log(p10 ./ (m * m0')) ...
+          + p01 .* log(p01 ./ (m0 * m')) ...
+          + p00 .* log(p00 ./ (m0 * m0'));
+    I_mat(1:N+1:end) = 0;
+    I_mat = max((I_mat + I_mat') / 2, 0);
+end
 
-        % Backtracking majorization check on smooth part f(y)
-        accepted = false;
-        for ls = 1:15
-            x_new = y - step * gy;
-            % Soft-thresholding proximal operator on J entries only (2*lam_l1 for symmetric pairs)
-            thr = step * (2 * lam_l1);
-            j_part = x_new((N + 1):end);
-            x_new((N + 1):end) = sign(j_part) .* max(abs(j_part) - thr, 0);
+function adj = prim_mst_mask(I_mat)
+    N = size(I_mat, 1);
+    in_tree = false(N, 1);
+    in_tree(1) = true;
+    max_w = I_mat(:, 1); max_w(1) = -Inf;
+    parent = ones(N, 1);
+    adj = false(N, N);
 
-            dx = x_new - y;
-            f_new = plm_obj_only_support(x_new, S, W, supp_idx, N, beta, lam_l2, lam_sp);
-            if f_new <= fy + gy' * dx + (0.5 / step) * (dx' * dx) + 1e-10
-                accepted = true;
-                break;
-            end
-            step = step * 0.5;
-        end
+    for k = 1:(N - 1)
+        vw = max_w; vw(in_tree) = -Inf;
+        [~, v_new] = max(vw);
+        u = parent(v_new);
+        in_tree(v_new) = true;
+        adj(u, v_new) = true; adj(v_new, u) = true;
 
-        if ~accepted
-            break;
-        end
-
-        % O'Donoghue-Candes adaptive restart when momentum opposes descent
-        if (y - x_new)' * (x_new - x) > 0
-            t_fista = 1.0;
-            y = x_new;
-        else
-            t_next = 0.5 * (1 + sqrt(1 + 4 * t_fista^2));
-            y = x_new + ((t_fista - 1) / t_next) * (x_new - x);
-            t_fista = t_next;
-        end
-
-        diff_inf = max(abs(x_new - x));
-        x = x_new;
-        if ls == 1
-            step = min(step * 1.25, 4.0);
-        end
-        if diff_inf < 1e-4
-            break;
-        end
+        col_w = I_mat(:, v_new);
+        better = ~in_tree & (col_w > max_w);
+        max_w(better) = col_w(better);
+        parent(better) = v_new;
     end
+end
 
-    [h, J] = unpack_support(x, supp_idx, N);
+function supp_idx = build_topk_support(I_mat, tree_mask, K, tri_mask)
+    N = size(I_mat, 1);
+    if K >= N - 1
+        supp_idx = find(tri_mask);
+        return;
+    end
+    adj = tree_mask;
+    [~, ord] = sort(I_mat, 1, 'descend');
+    for i = 1:N
+        nbrs = ord(1:min(K, N - 1), i);
+        nbrs = nbrs(nbrs ~= i);
+        adj(nbrs, i) = true;
+        adj(i, nbrs) = true;
+    end
+    supp_idx = find(tri_mask & adj);
 end
 
 % -------------------------------------------------------------------------
-% Stage 2: Smooth Support-Restricted Symmetric PLM via L-BFGS
+% Support-Restricted Symmetric PLM via L-BFGS
 % -------------------------------------------------------------------------
 function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, lam_sp, max_iter)
     N = size(S, 1);
@@ -214,9 +194,7 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
     hist_count = 0;
 
     for iter = 1:max_iter
-        if norm(g, Inf) < 1e-4
-            break;
-        end
+        if norm(g, Inf) < 1e-4, break; end
 
         q = g;
         k_use = min(hist_count, M_hist);
@@ -246,9 +224,7 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
 
         gp = g' * p;
         if gp >= 0
-            p = -g;
-            gp = -(g' * g);
-            hist_count = 0;
+            p = -g; gp = -(g' * g); hist_count = 0;
         end
 
         step = 1.0;
@@ -263,9 +239,7 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
             step = step * 0.5;
         end
 
-        if ~accepted
-            break;
-        end
+        if ~accepted, break; end
 
         sk = x_new - x;
         yk = g_new - g;
@@ -280,10 +254,7 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
             Y_hist(:, slot) = yk;
             rho(slot)       = 1.0 / sy;
         end
-
-        if norm(sk, Inf) < 1e-5
-            break;
-        end
+        if norm(sk, Inf) < 1e-5, break; end
     end
 
     [h, J] = unpack_support(x, supp_idx, N);
@@ -293,9 +264,7 @@ function [f, g] = plm_obj_grad_support(x, S, W, supp_idx, N, beta, lam_l2, lam_s
     T = size(S, 2);
     [h, J] = unpack_support(x, supp_idx, N);
 
-    H = h + J * S;
-    Z = -2 * beta * (S .* H);
-
+    Z = -2 * beta * (S .* (h + J * S));
     loss_data = sum(max(Z, 0) + log1p(exp(-abs(Z))), 'all') / T;
     loss_reg  = 0.5 * lam_l2 * sum(J.^2, 'all');
     if lam_sp > 0
@@ -312,18 +281,7 @@ function [f, g] = plm_obj_grad_support(x, S, W, supp_idx, N, beta, lam_l2, lam_s
     if lam_sp > 0
         grad_J_full = grad_J_full + 2 * lam_sp * (J - W);
     end
-
     g = [grad_h; grad_J_full(supp_idx)];
-end
-
-function f = plm_obj_only_support(x, S, W, supp_idx, N, beta, lam_l2, lam_sp)
-    T = size(S, 2);
-    [h, J] = unpack_support(x, supp_idx, N);
-    Z = -2 * beta * (S .* (h + J * S));
-    f = sum(max(Z, 0) + log1p(exp(-abs(Z))), 'all') / T + 0.5 * lam_l2 * sum(J.^2, 'all');
-    if lam_sp > 0
-        f = f + 0.5 * lam_sp * sum((J - W).^2, 'all');
-    end
 end
 
 function nll = eval_plm_nll(S, h, J, beta)

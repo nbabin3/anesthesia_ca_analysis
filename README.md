@@ -1,36 +1,58 @@
 # anesthesia_ca_analysis
 
-Network, statistical-mechanics, criticality, and directed-connectivity analysis pipeline for hippocampal CA1 calcium imaging and SUA electrophysiology during anesthesia transitions (Formozov et al., 2022, [doi:10.1038/s41597-022-01244-2](https://doi.org/10.1038/s41597-022-01244-2)).
+Multi-mouse statistical-mechanics, criticality, directed-connectivity, and hybrid LIF Spiking Neural Network (SNN) analysis pipeline for hippocampal CA1 calcium imaging and SUA electrophysiology during anesthesia transitions (Formozov et al., 2022, [doi:10.1038/s41597-022-01244-2](https://doi.org/10.1038/s41597-022-01244-2)).
 
 ## Quick Start
 
-1. Download the dataset from [doi:10.12751/g-node.lkx6kk](https://doi.org/10.12751/g-node.lkx6kk) using DataLad (subdirectories under `Anesthesia_CA1/Anesthesia/calcium_imaging_transition_state/concatenated/`).
-2. Extract CASCADE spike probabilities (Python):
+1. Download the dataset from [doi:10.12751/g-node.lkx6kk](https://doi.org/10.12751/g-node.lkx6kk) via DataLad (`Anesthesia_CA1/Anesthesia/calcium_imaging_transition_state/concatenated/`).
+2. Extract CASCADE spike probabilities (skips already-processed sessions unless `--force` is passed):
    ```bash
-   python3 get_events_cascade.py --mouse-id 8235 --sessions isoflurane MMF keta
+   # Single mouse
+   python3 get_events_cascade.py --mouse-id 8235
+
+   # Full cohort auto-discovery
+   python3 get_events_cascade.py --all-mice
    ```
-3. Configure paths and model toggles in `cfg` at the top of `anesthesia_analysis.m`, then run `anesthesia_analysis` in MATLAB. Results are saved to `results_mouse_<id>.mat` in the mouse directory.
+3. Run `anesthesia_analysis` in MATLAB after setting `cfg.mode` at the top of `anesthesia_analysis.m`:
+   - **Single mouse**: `cfg.mode = 'single'; cfg.mouse_ids = {'8235'};`
+   - **Full cohort**: `cfg.mode = 'cohort'; cfg.mouse_ids = {};` (auto-discovers all mice present in `meta_recordings_transition_state.csv` and on disk).
 4. For single-unit electrophysiology comparison, run `anesthesia_ephys_analysis.m`.
+
+## Systematic Caching & Output Layout
+
+Every run computes a deterministic 12-character SHA-256 fingerprint (`param_hash`) over all analysis-affecting parameters in `cfg`. Prior runs with identical parameters are loaded automatically unless `cfg.force_recompute = true`.
+
+```text
+<output_dir>/
+  mice/
+    mouse_<id>_<hash>.mat          # Full per-mouse results + metadata
+    mouse_<id>_<hash>_meta.json    # Human-readable parameter & timestamp sidecar
+  cohort/
+    cohort_<hash>.mat              # Tidy table, pooled C(T) curves, LME results
+    cohort_summary_<hash>.csv      # Analysis-ready CSV (mouse_id x drug x state)
+  snn/
+    snn_<hash>.mat                 # Cohort biophysical priors + per-mouse tuned SNNs
+    snn_summary_<hash>.csv         # SNN benchmark & drug-perturbation parameters
+```
 
 ## Repository Structure
 
 | Module | Role |
 |---|---|
-| `anesthesia_analysis.m` | Master calcium imaging pipeline (awake, anesthesia, 6h recovery across drugs) |
-| `anesthesia_ephys_analysis.m` | Companion SUA electrophysiology pipeline (binning, centered PCD RBM, exact RBM thermodynamics) |
-| `get_events_cascade.py` | CLI Python script for CASCADE spike probability extraction |
-| `preprocess_traces.m` | Loads Suite2p `.npy` files, filters ROIs, removes flatlines, subtracts neuropil |
-| `extract_session_frames.m` | Parses metadata CSV and intersects Analysis & Quiet periods |
-| `extract_events.m` | Unified event extractor (`cascade_peaks`, `cascade_discrete`, `zscore_peaks`, `oasis`) |
-| `infer_discrete_spikes_fast.m` | Local-update MATLAB port of CASCADE discrete spike inference |
-| `rebin_data.m` | Temporal downsampling (`binary`, `sum`, `mean`) |
-| `evaluate_binary_model.m` | Standardized model evaluation (`fc`, `fc_indep`, connected `fc_cov`, `JS(P_K)`, rate/joint MAE) |
-| `analyze_coactivity.m` | Pearson correlation and Fisher-Z connectivity |
-| `analyze_avalanches.m` | Capek et al. (2023) avalanches with integer floor, weighted $\chi$, MLE $(\tau, \alpha)$, DCC, and Wilting-Priesemann branching ratio $\hat{\sigma}$ |
-| `analyze_ising_model.m` / `simulate_ising_mcmc.m` | L2-regularized symmetric Pseudolikelihood Maximization (PLM) Ising model (L-BFGS + blocked CV) + incremental Glauber MCMC |
+| `anesthesia_analysis.m` | Master single-mouse / multi-mouse cohort orchestrator |
+| `run_mouse_analysis.m` | Parameter-cached per-mouse analytical runner |
+| `cache_utils.m` | SHA-256 parameter fingerprinting, cache I/O, and mouse discovery |
+| `aggregate_cohort_results.m` | Tidy cohort table builder, pooled $C(T)$ curves, and `fitlme` mixed-effects stats |
+| `anesthesia_ephys_analysis.m` | Companion SUA electrophysiology pipeline (binning, RBM, exact RBM thermodynamics) |
+| `get_events_cascade.py` | Multi-mouse CLI CASCADE probability extractor (skips completed sessions) |
+| `preprocess_traces.m` / `extract_session_frames.m` / `rebin_data.m` | Suite2p loading, neuropil subtraction, Analysis/Quiet clipping, and temporal rebinning |
+| `extract_events.m` / `infer_discrete_spikes_fast.m` | Unified event extraction (`cascade_peaks`, `cascade_discrete`, `zscore_peaks`, `oasis`) |
+| `evaluate_binary_model.m` | Standardized `fc`, `fc_indep`, connected `fc_cov`, `JS(P_K)`, and rate/joint error metrics |
+| `analyze_ising_model.m` / `simulate_ising_mcmc.m` | Top-$K$ MI + MST constrained symmetric PLM Ising model (blocked CV) + incremental Glauber MCMC |
 | `analyze_tree_ising.m` | Exact minimax-entropy Tree Ising model (Lynn et al., 2025) + exact ancestral sampling |
-| `analyze_rbm.m` | Centered mini-batch PCD-5 RBM with momentum, sparse hidden init, and parallel-chain MCMC |
-| `analyze_thermodynamics.m` | Ising (`{-1,1}` / `{0,1}`) & exact RBM free-energy landscapes, interaction specific heat $\Delta C$, and exact $O(N)$ Tree BP temperature sweeps $C(T)$ & $T^*$ |
-| `analyze_ddc.m` | Per-neuron z-scored, Savitzky-Golay, ridge-regularized, cross-validated Nonlinear DDC (Chen et al., 2022) |
-| `sort_network_hierarchy.m` / `align_rois_across_sessions.m` | Ward hierarchical ordering and cross-session ROI alignment |
-| `plot_*.m`, `plot_utils.m`, `print_summary.m` | Standardized plotting suite and comprehensive text summary report |
+| `analyze_rbm.m` | SVD-initialized Adam Centered PCD-5 RBM + equilibrium bias calibration + parallel MCMC |
+| `analyze_thermodynamics.m` | PLM Ising, Tree-Ising, and exact RBM free-energy landscapes, true $\Delta C$, and exact $O(N)$ BP $C(T)$ sweeps |
+| `analyze_ddc.m` | Causal multi-lag Ridge VAR directed connectivity (`lagged_var` on 30 Hz CASCADE, plus optional legacy `ddc`) |
+| `analyze_avalanches.m` | Capek avalanches with integer floor, KS-optimal discrete MLE $(\tau, \alpha)$, DCC, and profile-LS branching ratio $\hat{\sigma}$ / $\tau_{\text{MR}}$ |
+| `simulate_snn.m` / `tune_cohort_snn.m` | Hybrid Sparse Recurrent + Low-Rank OU-Latent LIF SNN blending cohort pooled priors with individualized Empirical-Bayes tuning |
+| `plot_*.m`, `plot_utils.m`, `print_summary.m` | Standardized single-mouse, cohort (`plot_cohort_summary`), and SNN (`plot_snn_results`) plotting suite |
