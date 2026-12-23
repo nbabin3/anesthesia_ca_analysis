@@ -136,7 +136,7 @@ function snn = tune_cohort_snn(cohort_results, cohort, cfg, dirs, param_hash, cf
                 dur_full = size(sc.events_emp, 2) * bin_size;
                 p_prior_eval = p_prior;
                 p_prior_eval.burn_in_sec = 5.0;
-                [I_prior, ~] = calibrate_snn_rates(sc, p_prior_eval, 5);
+                [I_prior, ~] = calibrate_snn_rates(sc, p_prior_eval, 6, 100.0);
                 ev_prior = simulate_snn(sc.W_sparse, sc.W_lat, I_prior, p_prior_eval, dur_full, bin_size);
                 met_prior = evaluate_binary_model(ev_prior, sc.events_emp);
 
@@ -171,7 +171,7 @@ function snn = tune_cohort_snn(cohort_results, cohort, cfg, dirs, param_hash, cf
 
                 % Final full-duration calibrated simulation for individualized SNN
                 p_ind.burn_in_sec = 5.0;
-                [I_ind, ~] = calibrate_snn_rates(sc, p_ind, 6);
+                [I_ind, ~] = calibrate_snn_rates(sc, p_ind, 7, 100.0);
                 [ev_sim, spikes_fine] = simulate_snn(sc.W_sparse, sc.W_lat, I_ind, p_ind, dur_full, bin_size);
 
                 met_ind = evaluate_binary_model(ev_sim, sc.events_emp);
@@ -335,29 +335,42 @@ function sc = build_mouse_scaffold(dres, state_key, bin_size)
                 'C_emp_tree', C_emp_tree);
 end
 
-function [I_cal, ev_last] = calibrate_snn_rates(sc, params, n_iters)
-    % Fast closed-loop homeostatic excitability calibration matching per-neuron firing rates
+function [I_cal, ev_last] = calibrate_snn_rates(sc, params, n_iters, cal_dur)
+    % Symmetric closed-loop homeostatic calibration (no sparse zero-count overshoot)
+    if nargin < 4 || isempty(cal_dur), cal_dur = 45.0; end
+
     I_cal  = sc.I_init;
     p_emp  = sc.p_emp;
+    silent = (p_emp <= 0);
+    I_cal(silent) = -1.2;
+
     p_fast = params;
-    p_fast.burn_in_sec = 1.5;
+    p_fast.burn_in_sec = 2.0;
+
+    sqrt_emp      = sqrt(p_emp);
+    sqrt_emp_mean = sqrt(mean(p_emp));
 
     for it = 1:n_iters
-        ev_last = simulate_snn(sc.W_sparse, sc.W_lat, I_cal, p_fast, 35.0, sc.bin_size);
-        p_sim   = mean(ev_last, 2);
-        err_log = log((p_emp + 5e-4) ./ (p_sim + 5e-4));
-        step    = 0.14 / (1 + 0.25 * (it - 1));
-        I_cal   = max(min(I_cal + step * err_log, 1.8), -1.5);
+        ev_last  = simulate_snn(sc.W_sparse, sc.W_lat, I_cal, p_fast, cal_dur, sc.bin_size);
+        p_sim    = mean(ev_last, 2);
+
+        % Bounded symmetric per-neuron sqrt-rate correction + global mean-rate nudge
+        step     = 0.90 / (1 + 0.25 * (it - 1));
+        delta_i  = max(min(step * (sqrt_emp - sqrt(p_sim)), 0.22), -0.22);
+        g_shift  = max(min(0.45 * (sqrt_emp_mean - sqrt(mean(p_sim))), 0.10), -0.10);
+
+        I_cal = max(min(I_cal + delta_i + g_shift, 1.8), -1.5);
+        I_cal(silent) = -1.2;
     end
 end
 
 function [loss, met] = eval_snn_candidate(sc, params, sim_dur, bin_size, cal_iters)
-    [I_cal, ~] = calibrate_snn_rates(sc, params, cal_iters);
+    [I_cal, ~] = calibrate_snn_rates(sc, params, cal_iters, 45.0);
     ev_sim = simulate_snn(sc.W_sparse, sc.W_lat, I_cal, params, sim_dur, bin_size);
     met    = evaluate_binary_model(ev_sim, sc.events_emp);
 
     % Multi-objective loss: connected covariance + synchrony P(K) + rate error
-    loss = (1 - met.fc_cov) + 4.0 * met.js_pk + 0.5 * met.mae_rate;
+    loss = (1 - met.fc_cov) + 4.0 * met.js_pk + 0.8 * met.mae_rate;
 end
 
 function [obj, met] = eval_snn_eb(sc, p_cand, p_prior, eb_weight, sim_dur, bin_size)

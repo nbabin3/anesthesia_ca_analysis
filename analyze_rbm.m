@@ -2,8 +2,8 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
 % ANALYZE_RBM - Trains a Centered Binary Restricted Boltzmann Machine using:
 %   1. Active-cell filtering (>= 3 events) to prevent silent-cell noise drowning
 %   2. SVD/PCA warm-start for W so hidden units immediately align with data modes
-%   3. Adam optimizer on mini-batch Centered PCD-5 with calibrated L2/L1 decay
-%   4. Final visible-bias calibration pass to tighten equilibrium firing rates
+%   3. Adam optimizer on mini-batch Centered PCD-5 with balanced L2/L1 decay (2e-4 / 1e-4)
+%   4. Gentle continuous-probability equilibrium bias polish (no 0/1 sparse overshoot)
 
     if nargin < 2 || isempty(num_hidden), num_hidden = 10; end
     if nargin < 3 || isempty(max_epochs), max_epochs = 150; end
@@ -45,7 +45,7 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
 
         batch_size = min(100, T);
         k_pcd      = 5;
-        l2_decay   = 1e-3; % Stronger L2 prevents W drift and stabilizes rates
+        l2_decay   = 2e-4; % Balanced L2 preserves strong assemblies even on small N_act
         l1_decay   = 1e-4;
         nu_center  = 0.02;
         beta1 = 0.9; beta2 = 0.999; eps_a = 1e-8;
@@ -63,7 +63,7 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
 
         for epoch = 1:max_epochs
             perm = randperm(T);
-            lr = learning_rate / (1 + 0.008 * (epoch - 1));
+            lr = learning_rate / (1 + 0.006 * (epoch - 1));
 
             for start_idx = 1:batch_size:T
                 end_idx = min(start_idx + batch_size - 1, T);
@@ -121,18 +121,26 @@ function [W, a, b, hidden_probs, sim] = analyze_rbm(events, num_hidden, max_epoc
         a_act = a_act - W_act * mu_h;
         b     = b - W_act' * mu_v;
 
-        % Final visible-bias calibration pass (holds W and b fixed to match equilibrium rates)
-        n_cal = 200;
+        % Gentle variance-free equilibrium bias polish using continuous probabilities
+        n_cal = 500;
         V_cal = double(rand(N_act, n_cal) < mu_v);
-        for cal_it = 1:15
+        for gs = 1:40
+            H_cal = double(rand(num_hidden, n_cal) < sigmoid(W_act' * V_cal + b));
+            V_cal = double(rand(N_act, n_cal)      < sigmoid(W_act * H_cal + a_act));
+        end
+        for cal_it = 1:5
+            p_acc = zeros(N_act, 1);
             for gs = 1:10
-                H_cal = double(rand(num_hidden, n_cal) < sigmoid(W_act' * V_cal + b));
-                V_cal = double(rand(N_act, n_cal)      < sigmoid(W_act * H_cal + a_act));
+                H_cal   = double(rand(num_hidden, n_cal) < sigmoid(W_act' * V_cal + b));
+                V_probs = sigmoid(W_act * H_cal + a_act);
+                V_cal   = double(rand(N_act, n_cal) < V_probs);
+                p_acc   = p_acc + mean(V_probs, 2);
             end
-            rate_sim = mean(V_cal, 2);
-            % Log-odds step gently matches empirical firing rates without distorting W
-            a_act = a_act + 0.5 * (log((mu_v + 1e-4) ./ (1 - mu_v + 1e-4)) ...
-                                 - log((rate_sim + 1e-4) ./ (1 - rate_sim + 1e-4))) * 0.25;
+            rate_prob = p_acc / 10;
+            % Clamped damped Newton step in log-odds using smooth probabilities (never 0)
+            denom   = max(rate_prob .* (1 - rate_prob), 0.02);
+            delta_a = max(min(0.25 * (mu_v - rate_prob) ./ denom, 0.10), -0.10);
+            a_act   = a_act + delta_a;
         end
 
         W(active_idx, :) = W_act;

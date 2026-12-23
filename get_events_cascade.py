@@ -1,6 +1,8 @@
 import argparse
 import glob
 import os
+import shutil
+import subprocess
 import numpy as np
 import scipy.io as sio
 
@@ -20,12 +22,73 @@ DEFAULT_MODEL_DIR = "/Users/nilesbabin/Downloads/Cascade/Pretrained_models"
 def discover_mice(base_dir):
     if not os.path.isdir(base_dir):
         return []
-    mice = []
-    for entry in sorted(os.listdir(base_dir)):
-        full = os.path.join(base_dir, entry)
-        if os.path.isdir(full) and entry.isdigit():
-            mice.append(entry)
-    return mice
+    return [
+        entry
+        for entry in sorted(os.listdir(base_dir))
+        if os.path.isdir(os.path.join(base_dir, entry)) and entry.isdigit()
+    ]
+
+
+def find_datalad(custom_cmd=None):
+    if custom_cmd:
+        resolved = shutil.which(custom_cmd) or (custom_cmd if os.path.isfile(custom_cmd) else None)
+        if resolved:
+            return resolved
+    found = shutil.which("datalad")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    candidates = [
+        "/opt/homebrew/bin/datalad",
+        "/usr/local/bin/datalad",
+        os.path.join(home, ".local", "bin", "datalad"),
+        os.path.join(home, "miniconda3", "bin", "datalad"),
+        os.path.join(home, "anaconda3", "bin", "datalad"),
+        os.path.join(home, "miniforge3", "bin", "datalad"),
+        os.path.join(home, "mambaforge", "bin", "datalad"),
+    ]
+    for env_root in ("miniconda3", "anaconda3", "miniforge3", "mambaforge"):
+        candidates.extend(glob.glob(os.path.join(home, env_root, "envs", "*", "bin", "datalad")))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def ensure_datalad_files(paths, datalad_cmd=None):
+    """Fetch any git-annex phantom symlinks (islink=True, exists=False) via `datalad get`."""
+    phantoms = [p for p in paths if os.path.islink(p) and not os.path.exists(p)]
+    if not phantoms:
+        return True, []
+
+    dl_bin = find_datalad(datalad_cmd)
+    if not dl_bin:
+        print(f"  -> [DataLad] Found {len(phantoms)} phantom file(s) but `datalad` was not found on PATH.")
+        return False, []
+
+    env = os.environ.copy()
+    dl_dir = os.path.dirname(dl_bin)
+    env["PATH"] = f"{dl_dir}:/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "")
+
+    print(f"  -> [DataLad] Fetching {len(phantoms)} phantom file(s)...")
+    res = subprocess.run([dl_bin, "get", *phantoms], env=env, check=False)
+    fetched = [p for p in phantoms if os.path.exists(p)]
+    ok = (res.returncode == 0) and all(os.path.exists(p) for p in paths)
+    return ok, fetched
+
+
+def drop_datalad_files(paths, datalad_cmd=None):
+    existing = [p for p in paths if os.path.exists(p)]
+    if not existing:
+        return
+    dl_bin = find_datalad(datalad_cmd)
+    if not dl_bin:
+        return
+    env = os.environ.copy()
+    dl_dir = os.path.dirname(dl_bin)
+    env["PATH"] = f"{dl_dir}:/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "")
+    print(f"  -> [DataLad] Dropping {len(existing)} fetched file(s)...")
+    subprocess.run([dl_bin, "drop", *existing], env=env, check=False)
 
 
 def run_cascade_extraction(
@@ -38,6 +101,9 @@ def run_cascade_extraction(
     batch_size=50,
     run_discrete=False,
     force=False,
+    auto_datalad=True,
+    datalad_cmd=None,
+    drop_after=False,
 ):
     cascade.download_model(model_name, model_folder=model_dir)
 
@@ -58,13 +124,22 @@ def run_cascade_extraction(
                 print(f"  -> [{drug}] Cached output already exists ({save_path}). Skipping (use --force to recompute).")
                 continue
 
+            # Fetch F, Fneu, iscell, and stat.npy (so MATLAB has stat.npy ready too)
+            req_files = [
+                os.path.join(suite2p_path, fn)
+                for fn in ("F.npy", "Fneu.npy", "iscell.npy", "stat.npy")
+            ]
+            fetched = []
+            if auto_datalad:
+                _, fetched = ensure_datalad_files(req_files, datalad_cmd=datalad_cmd)
+
             print(f"  -> [{drug}] Loading Suite2p traces...")
             try:
                 F = np.load(os.path.join(suite2p_path, "F.npy"))
                 Fneu = np.load(os.path.join(suite2p_path, "Fneu.npy"))
                 iscell = np.load(os.path.join(suite2p_path, "iscell.npy"))
             except FileNotFoundError:
-                print(f"  -> [{drug}] Suite2p files missing in {suite2p_path}")
+                print(f"  -> [{drug}] Suite2p files missing (or unfetched DataLad phantom) in {suite2p_path}")
                 continue
 
             valid_cells = iscell[:, 0] == 1
@@ -95,6 +170,9 @@ def run_cascade_extraction(
             sio.savemat(save_path, payload)
             print(f"  -> [{drug}] Saved: {save_path}")
 
+            if drop_after and fetched:
+                drop_datalad_files(fetched, datalad_cmd=datalad_cmd)
+
     print("\nCASCADE extraction complete.")
 
 
@@ -110,6 +188,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--discrete", action="store_true", help="Also run CASCADE discrete spike inference.")
     parser.add_argument("--force", action="store_true", help="Overwrite existing cascade_spike_probabilities.mat files.")
+    parser.add_argument("--no-datalad", action="store_true", help="Disable automatic `datalad get` for phantom symlinks.")
+    parser.add_argument("--datalad-cmd", default=None, help="Optional explicit path to the `datalad` binary.")
+    parser.add_argument("--drop-after", action="store_true", help="Run `datalad drop` on newly fetched .npy files after extraction.")
     args = parser.parse_args()
 
     mouse_ids = discover_mice(args.base_dir) if args.all_mice else args.mouse_id
@@ -126,6 +207,9 @@ def main():
         batch_size=args.batch_size,
         run_discrete=args.discrete,
         force=args.force,
+        auto_datalad=not args.no_datalad,
+        datalad_cmd=args.datalad_cmd,
+        drop_after=args.drop_after,
     )
 
 

@@ -1,6 +1,8 @@
 function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg, dirs, param_hash, cfg_sig)
 % RUN_MOUSE_ANALYSIS - Runs (or loads from parameter-matched cache) the full
 % multi-drug, multi-state analytical pipeline for a single mouse.
+% Automatically fetches DataLad phantom files if enabled, and never caches
+% empty-session runs.
 
     mouse_id = char(string(mouse_id));
     cache_path = cache_utils.mouse_cache_path(dirs, mouse_id, param_hash);
@@ -25,6 +27,11 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
     end
     av_fps = min(cfg.frame_rate, 1 / cfg.avalanche_bin_size);
 
+    dl_opts = struct('auto_get', true, 'cmd', '');
+    if isfield(cfg, 'auto_datalad_get'), dl_opts.auto_get = logical(cfg.auto_datalad_get); end
+    if isfield(cfg, 'datalad_cmd'),      dl_opts.cmd      = cfg.datalad_cmd; end
+    drop_after = isfield(cfg, 'datalad_drop_after') && logical(cfg.datalad_drop_after);
+
     results = struct();
     results.params = struct('mouse_id', mouse_id, 'bin_size', cfg.bin_size, ...
                             'avalanche_bin_size', cfg.avalanche_bin_size, ...
@@ -35,6 +42,7 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
     short_names = {'aw', 'an', 'rec'};
     skew_names  = {'awake_skew', 'anesth_skew', 'rec_skew'};
     sessions_found = {};
+    fetched_for_mouse = {};
 
     for s = 1:numel(cfg.sessions)
         drug = cfg.sessions{s};
@@ -47,18 +55,29 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
         end
         suite2p_path = fullfile(cfg.base_dir, mouse_id, matched(1).name, 'suite2p', 'plane0');
 
-        % 1. Load & preprocess Suite2p traces + ROI metadata
-        [F_clean_concat, F0, keep_mask, stat_clean] = preprocess_traces(suite2p_path, cfg.neuropil_factor);
-
+        % Check CASCADE file BEFORE triggering heavy Suite2p downloads if CASCADE is required
         cascade_file = fullfile(suite2p_path, 'cascade_spike_probabilities.mat');
         has_cascade  = isfile(cascade_file);
+        if ~has_cascade && startsWith(lower(cfg.event_method), 'cascade')
+            warning('Mouse %s (%s): Missing %s. Run `python3 get_events_cascade.py --all-mice` first. Skipping session.', ...
+                mouse_id, drug, cascade_file);
+            continue;
+        end
+
+        % 1. Load & preprocess Suite2p traces + ROI metadata (auto-fetching DataLad phantoms)
+        try
+            [F_clean_concat, F0, keep_mask, stat_clean, fetched_s] = ...
+                preprocess_traces(suite2p_path, cfg.neuropil_factor, dl_opts);
+            fetched_for_mouse = [fetched_for_mouse, fetched_s]; %#ok<AGROW>
+        catch ME
+            warning('Mouse %s (%s): %s Skipping session.', mouse_id, drug, ME.message);
+            continue;
+        end
+
         if has_cascade
             tmp = load(cascade_file, 'spike_prob');
             F_cascade_concat = tmp.spike_prob(keep_mask, :);
             F_cascade_concat(isnan(F_cascade_concat)) = 0;
-        elseif startsWith(cfg.event_method, 'cascade')
-            warning('Mouse %s (%s): Missing %s. Skipping session.', mouse_id, drug, cascade_file);
-            continue;
         end
 
         % 2. Extract state bounds
@@ -109,7 +128,6 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
             end
             res.highres.(['events_' sname]) = ev_hr;
 
-            % Rebin data for network models
             F_bin   = rebin_data(F_hr,   cfg.frame_rate, cfg.bin_size, 'mean');
             F_z_bin = rebin_data(F_z_hr, cfg.frame_rate, cfg.bin_size, 'mean');
             ev_bin  = rebin_data(ev_hr,  cfg.frame_rate, cfg.bin_size, 'binary');
@@ -127,11 +145,9 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
             end
             dur_sec = size(ev_use, 2) / eff_fps;
 
-            % Skewness & Firing Rates
             res.metrics.(skew_names{st}) = skewness(F_use, 0, 2);
             res.rates.(sname)            = sum(ev_use, 2) / dur_sec;
 
-            % Coactivity & Split-Half Validation
             [~, Z_mat] = analyze_coactivity(F_bin);
             res.(['Z_' sname]) = Z_mat;
 
@@ -159,9 +175,9 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
             res.avalanches.(sname) = struct('sizes', av_sz, 'durations', av_dur, ...
                                             'frames', av_frames, 'theta', av_theta, 'stats', av_stats);
 
-            % Top-K MI Pairwise Ising Model + Thermodynamics
+            % Tree-Anchored Top-K MI Pairwise Ising Model + Thermodynamics
             if cfg.run_ising
-                fprintf('\n--- %s ISING MODEL (TOP-K PLM, Mouse %s | %s) ---\n', upper(sname), mouse_id, drug);
+                fprintf('\n--- %s ISING MODEL (TREE-ANCHORED PLM, Mouse %s | %s) ---\n', upper(sname), mouse_id, drug);
                 [J, W_sp, ising_p, h, fc, S_sim, R_ss, R_mm, ee, ss, mm, is_met] = analyze_ising_model( ...
                     ev_use, stat_clean, cfg.ising_decay, cfg.run_ising_grid_search, cfg.num_ising_samples);
 
@@ -180,7 +196,7 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
                                             'pdf_E', pdf_E, 'bins', bins_E, 'edges', edges_E);
             end
 
-            % RBM (SVD-Init Adam PCD-5 + Bias Polish) + Exact RBM Free-Energy Thermodynamics
+            % Calibrated SVD-Init Adam PCD-5 RBM + Exact RBM Thermodynamics
             if cfg.run_rbm
                 fprintf('\n--- %s RBM (Mouse %s | %s) ---\n', upper(sname), mouse_id, drug);
                 [W_rbm, a_rbm, b_rbm, H_rbm, rbm_sim] = analyze_rbm( ...
@@ -237,7 +253,7 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
             end
         end
 
-        % 4. Sorting Indices (anchored to Awake state)
+        % 4. Sorting Indices
         [~, sort_rates] = sort(res.rates.awake, 'descend');
         [~, peak_times] = max(res.F_z_awake, [], 2);
         [~, sort_peak]  = sort(peak_times, 'ascend');
@@ -265,8 +281,19 @@ function [results, meta, from_cache] = run_mouse_analysis(mouse_id, T_meta, cfg,
                   'sessions_found', {sessions_found}, ...
                   'cfg_signature', cfg_sig);
 
+    % Never save empty-session caches (prevents caching incomplete mice like 8238 before CASCADE)
     if cfg.save_results
-        fprintf('\nSaving Mouse %s results to cache: %s\n', mouse_id, cache_path);
-        cache_utils.save_with_meta(cache_path, struct('results', results), meta);
+        if ~isempty(sessions_found)
+            fprintf('\nSaving Mouse %s results (%d session(s)) to cache: %s\n', ...
+                mouse_id, numel(sessions_found), cache_path);
+            cache_utils.save_with_meta(cache_path, struct('results', results), meta);
+        else
+            warning('Mouse %s: No valid sessions processed; NOT writing empty cache file.', mouse_id);
+        end
+    end
+
+    % Optionally reclaim disk space for newly fetched DataLad files
+    if drop_after && ~isempty(fetched_for_mouse)
+        cache_utils.drop_datalad_files(fetched_for_mouse, dl_opts.cmd);
     end
 end

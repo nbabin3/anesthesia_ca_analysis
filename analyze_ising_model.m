@@ -1,11 +1,11 @@
 function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_ee_mm, ee, ss, mm, metrics] = analyze_ising_model(events, stat, lambda_space, do_grid_search, num_samples)
 % ANALYZE_ISING_MODEL - Estimates a sparse symmetric pairwise Ising model via
-% Top-K Mutual-Information Constrained Pseudolikelihood Maximization (PLM).
+% Tree-Anchored Top-K Mutual-Information Pseudolikelihood Maximization (PLM).
 %
-% Restricts candidate edges to the union of the Maximum Spanning Tree and each
-% neuron's top-K highest mutual-information neighbors (K in {4, 8, 16}, plus
-% full dense graph when N_active <= 40), bridging exact Tree-Ising (K~2) to
-% loopy sparse graphs while avoiding O(N^2) overfitting on finite recordings.
+% Anchors the L2 prior at the exact analytical Tree-Ising solution converted to
+% {-1, +1} spin coordinates (J_anchor = 0.25*J_tree, h_anchor = 0.5*h_tree +
+% 0.25*sum(J_tree,2)). Tree edges retain their exact minimax-entropy strength
+% while extra Top-K loopy edges are smoothly shrunk unless data-supported.
 
     if nargin < 3 || isempty(lambda_space), lambda_space = 100; end
     if nargin < 4 || isempty(do_grid_search), do_grid_search = false; end
@@ -30,7 +30,7 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
     J_matrix = zeros(N_cells, N_cells);
 
     best_K      = 0;
-    best_l2     = 0.02;
+    best_l2     = 0.08;
     best_sp     = 0;
     nnz_edges   = 0;
     total_edges = max(1, N_act * (N_act - 1) / 2);
@@ -39,38 +39,44 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
         ev_act  = double(events(active_idx, :) > 0);
         S_act   = 2 * ev_act - 1;
         W_act   = W(active_idx, active_idx);
-        h_init  = h_vector(active_idx);
         tri_act = triu(true(N_act), 1);
 
         T_tr = min(T - 1, max(10, floor(0.70 * T)));
-        S_tr = S_act(:, 1:T_tr);
-        S_te = S_act(:, (T_tr + 1):end);
+        ev_tr = ev_act(:, 1:T_tr);
+        S_tr  = S_act(:, 1:T_tr);
+        S_te  = S_act(:, (T_tr + 1):end);
 
-        % Compute MI matrix on training block ONLY (no test-set leakage!)
-        I_tr    = compute_mi_matrix(ev_act(:, 1:T_tr));
-        tree_tr = prim_mst_mask(I_tr);
+        % Training-only MI matrix & exact Tree-Ising anchor in {-1, +1} spin space
+        I_tr = compute_mi_matrix(ev_tr);
+        [tree_tr, h_anc_tr, J_anc_tr] = fit_tree_anchor_pm(ev_tr, I_tr);
 
-        % Candidate degree budgets K (plus full graph for small active populations)
         K_grid = [4, 8, 16];
         K_grid = K_grid(K_grid < N_act);
         if N_act <= 40 || isempty(K_grid)
             K_grid = unique([K_grid, N_act - 1]);
         end
-        l2_grid = [0.005, 0.02, 0.08];
+        l2_grid = [0.01, 0.05, 0.20];
         if do_grid_search
             sp_grid = [0, 0.01, 0.05];
         else
             sp_grid = 0;
         end
 
-        best_val_nll = Inf;
-        fprintf('    Top-K MI PLM Cross-Validation (N_active=%d/%d, T=%d)...\n', N_act, N_cells, T);
+        % Baseline: pure Tree-Ising anchor (K = 0, no extra loopy edges)
+        best_val_nll = eval_plm_nll(S_te, h_anc_tr, J_anc_tr, beta);
+        best_K  = 0;
+        best_l2 = Inf;
+        best_sp = 0;
+
+        fprintf('    Tree-Anchored Top-K PLM CV (N_active=%d/%d, T=%d | Tree Val NLL=%.4f)...\n', ...
+            N_act, N_cells, T, best_val_nll);
 
         for K = K_grid
             supp_tr = build_topk_support(I_tr, tree_tr, K, tri_act);
             for l2 = l2_grid
                 for lsp = sp_grid
-                    [h_tr, J_tr] = fit_plm_lbfgs_support(S_tr, W_act, h_init, supp_tr, beta, l2, lsp, 60);
+                    [h_tr, J_tr] = fit_plm_lbfgs_anchored(S_tr, W_act, h_anc_tr, J_anc_tr, ...
+                                                          supp_tr, beta, l2, lsp, 60);
                     val_nll = eval_plm_nll(S_te, h_tr, J_tr, beta);
                     if val_nll < best_val_nll
                         best_val_nll = val_nll;
@@ -82,18 +88,25 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
             end
         end
 
-        % Final full-data fit on Top-K* MI + MST support
-        I_all    = compute_mi_matrix(ev_act);
-        tree_all = prim_mst_mask(I_all);
-        supp_all = build_topk_support(I_all, tree_all, best_K, tri_act);
+        % Final full-data fit anchored to full-data exact Tree-Ising solution
+        I_all = compute_mi_matrix(ev_act);
+        [tree_all, h_anc_all, J_anc_all] = fit_tree_anchor_pm(ev_act, I_all);
 
-        [h_act, J_act] = fit_plm_lbfgs_support(S_act, W_act, h_init, supp_all, beta, best_l2, best_sp, 100);
-        nnz_edges = numel(supp_all);
+        if best_K == 0
+            h_act     = h_anc_all;
+            J_act     = J_anc_all;
+            nnz_edges = N_act - 1;
+        else
+            supp_all = build_topk_support(I_all, tree_all, best_K, tri_act);
+            [h_act, J_act] = fit_plm_lbfgs_anchored(S_act, W_act, h_anc_all, J_anc_all, ...
+                                                    supp_all, beta, best_l2, best_sp, 100);
+            nnz_edges = numel(supp_all);
+        end
 
         h_vector(active_idx)             = h_act;
         J_matrix(active_idx, active_idx) = J_act;
 
-        fprintf('      -> Selected Top-K=%d, L2=%.4f, sp=%.3f | Edges=%d/%d (%.1f%%) | Val NLL=%.4f\n', ...
+        fprintf('      -> Selected Top-K=%d, L2=%.4g, sp=%.3f | Edges=%d/%d (%.1f%%) | Val NLL=%.4f\n', ...
             best_K, best_l2, best_sp, nnz_edges, total_edges, 100 * nnz_edges / total_edges, best_val_nll);
     else
         fprintf('    [Ising] Fewer than 2 active cells (>=3 events); using independent model.\n');
@@ -116,8 +129,67 @@ function [J_matrix, spatial_prior, best_params, h_vector, fc, S_sim, R_ee_ss, R_
 end
 
 % -------------------------------------------------------------------------
-% Top-K Mutual Information + MST Graph Construction
+% Exact Tree-Ising Anchor Converted Analytically from {0,1} to {-1,+1}
 % -------------------------------------------------------------------------
+function [tree_adj, h_pm, J_pm] = fit_tree_anchor_pm(ev, I_mat)
+    [N, T] = size(ev);
+    eps_v  = 1e-4;
+
+    % Prim's MST
+    in_tree = false(N, 1);
+    in_tree(1) = true;
+    max_w  = I_mat(:, 1); max_w(1) = -Inf;
+    parent = ones(N, 1);
+    edges  = zeros(N - 1, 2);
+    tree_adj = false(N, N);
+
+    for k = 1:(N - 1)
+        vw = max_w; vw(in_tree) = -Inf;
+        [~, v_new] = max(vw);
+        u = parent(v_new);
+        in_tree(v_new) = true;
+        tree_adj(u, v_new) = true; tree_adj(v_new, u) = true;
+        edges(k, :) = [u, v_new];
+
+        col_w = I_mat(:, v_new);
+        better = ~in_tree & (col_w > max_w);
+        max_w(better) = col_w(better);
+        parent(better) = v_new;
+    end
+
+    % Exact {0, 1} Lynn et al. (2025) parameters with mild smoothing for MCMC stability
+    m = min(max((sum(ev, 2) + 0.5) / (T + 1), eps_v), 1 - eps_v);
+    C = (ev * ev') / T;
+
+    J_01 = zeros(N, N);
+    for k = 1:size(edges, 1)
+        i = edges(k, 1); j = edges(k, 2);
+        c_ij = min(max(C(i, j), eps_v), min(m(i), m(j)) - eps_v);
+        num  = max(c_ij * (1 - m(i) - m(j) + c_ij), eps_v);
+        den  = max((m(i) - c_ij) * (m(j) - c_ij), eps_v);
+        J_val = max(min(log(num / den), 6.0), -6.0);
+        J_01(i, j) = J_val;
+        J_01(j, i) = J_val;
+    end
+
+    h_01 = log(m ./ (1 - m));
+    for i = 1:N
+        nbrs = find(tree_adj(i, :));
+        if ~isempty(nbrs)
+            m_i  = m(i);
+            m_j  = m(nbrs)';
+            c_ij = min(max(C(i, nbrs), eps_v), min(m_i, m_j) - eps_v);
+            num  = max((1 - m_i) * (m_i - c_ij), eps_v);
+            den  = max(m_i * (1 - m_i - m_j + c_ij), eps_v);
+            h_01(i) = h_01(i) + sum(log(num ./ den));
+        end
+    end
+
+    % Exact algebraic map {0,1} -> {-1,+1} (preserves Boltzmann distribution identically)
+    J_pm = 0.25 * J_01;
+    h_pm = 0.5 * h_01 + 0.25 * sum(J_01, 2);
+end
+
 function I_mat = compute_mi_matrix(ev)
     [N, T] = size(ev);
     eps_v = 1e-6;
@@ -138,28 +210,6 @@ function I_mat = compute_mi_matrix(ev)
     I_mat = max((I_mat + I_mat') / 2, 0);
 end
 
-function adj = prim_mst_mask(I_mat)
-    N = size(I_mat, 1);
-    in_tree = false(N, 1);
-    in_tree(1) = true;
-    max_w = I_mat(:, 1); max_w(1) = -Inf;
-    parent = ones(N, 1);
-    adj = false(N, N);
-
-    for k = 1:(N - 1)
-        vw = max_w; vw(in_tree) = -Inf;
-        [~, v_new] = max(vw);
-        u = parent(v_new);
-        in_tree(v_new) = true;
-        adj(u, v_new) = true; adj(v_new, u) = true;
-
-        col_w = I_mat(:, v_new);
-        better = ~in_tree & (col_w > max_w);
-        max_w(better) = col_w(better);
-        parent(better) = v_new;
-    end
-end
-
 function supp_idx = build_topk_support(I_mat, tree_mask, K, tri_mask)
     N = size(I_mat, 1);
     if K >= N - 1
@@ -178,15 +228,15 @@ function supp_idx = build_topk_support(I_mat, tree_mask, K, tri_mask)
 end
 
 % -------------------------------------------------------------------------
-% Support-Restricted Symmetric PLM via L-BFGS
+% Support-Restricted Symmetric PLM Anchored at J_anchor via L-BFGS
 % -------------------------------------------------------------------------
-function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, lam_sp, max_iter)
+function [h, J] = fit_plm_lbfgs_anchored(S, W, h_anc, J_anc, supp_idx, beta, lam_l2, lam_sp, max_iter)
     N = size(S, 1);
-    n_edges = numel(supp_idx);
-    M_hist  = 7;
+    M_hist = 7;
 
-    x = [h_init(:); zeros(n_edges, 1)];
-    [f, g] = plm_obj_grad_support(x, S, W, supp_idx, N, beta, lam_l2, lam_sp);
+    % Warm-start directly at exact Tree-Ising solution
+    x = [h_anc(:); J_anc(supp_idx)];
+    [f, g] = plm_obj_grad_anchored(x, S, W, J_anc, supp_idx, N, beta, lam_l2, lam_sp);
 
     S_hist = zeros(numel(x), M_hist);
     Y_hist = zeros(numel(x), M_hist);
@@ -231,7 +281,7 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
         accepted = false;
         for ls = 1:15
             x_new = x + step * p;
-            [f_new, g_new] = plm_obj_grad_support(x_new, S, W, supp_idx, N, beta, lam_l2, lam_sp);
+            [f_new, g_new] = plm_obj_grad_anchored(x_new, S, W, J_anc, supp_idx, N, beta, lam_l2, lam_sp);
             if f_new <= f + 1e-4 * step * gp
                 accepted = true;
                 break;
@@ -260,13 +310,15 @@ function [h, J] = fit_plm_lbfgs_support(S, W, h_init, supp_idx, beta, lam_l2, la
     [h, J] = unpack_support(x, supp_idx, N);
 end
 
-function [f, g] = plm_obj_grad_support(x, S, W, supp_idx, N, beta, lam_l2, lam_sp)
+function [f, g] = plm_obj_grad_anchored(x, S, W, J_anc, supp_idx, N, beta, lam_l2, lam_sp)
     T = size(S, 2);
     [h, J] = unpack_support(x, supp_idx, N);
 
     Z = -2 * beta * (S .* (h + J * S));
+    dJ = J - J_anc;
+
     loss_data = sum(max(Z, 0) + log1p(exp(-abs(Z))), 'all') / T;
-    loss_reg  = 0.5 * lam_l2 * sum(J.^2, 'all');
+    loss_reg  = 0.5 * lam_l2 * sum(dJ.^2, 'all');
     if lam_sp > 0
         loss_reg = loss_reg + 0.5 * lam_sp * sum((J - W).^2, 'all');
     end
@@ -277,7 +329,7 @@ function [f, g] = plm_obj_grad_support(x, S, W, supp_idx, N, beta, lam_l2, lam_s
 
     grad_h = sum(R, 2);
     RS     = R * S';
-    grad_J_full = (RS + RS') + 2 * lam_l2 * J;
+    grad_J_full = (RS + RS') + 2 * lam_l2 * dJ;
     if lam_sp > 0
         grad_J_full = grad_J_full + 2 * lam_sp * (J - W);
     end

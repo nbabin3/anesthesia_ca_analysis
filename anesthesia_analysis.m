@@ -20,9 +20,12 @@ cfg.mode            = 'cohort';   % 'single' | 'cohort'
 cfg.mouse_ids       = {};         % e.g. {'8235'} for single/subset, or {} for auto-discover all
 cfg.sessions        = {'isoflurane', 'MMF', 'keta'};
 
-% Cache & Persistence Controls
-cfg.save_results    = true;
-cfg.force_recompute = false;      % Set true to ignore matching parameter-hash cache
+% Cache, Persistence & Automatic DataLad Phantom-File Controls
+cfg.save_results       = true;
+cfg.force_recompute    = false;   % Set true to ignore matching parameter-hash cache
+cfg.auto_datalad_get   = true;    % Auto-fetch git-annex phantom symlinks via `datalad get`
+cfg.datalad_cmd        = '';      % Optional explicit path to `datalad` (auto-detected if empty)
+cfg.datalad_drop_after = false;   % Set true to `datalad drop` newly fetched files after caching
 
 % Preprocessing & Temporal Resolution
 cfg.neuropil_factor    = 0.7;
@@ -65,6 +68,10 @@ cfg.plot_diagnostics      = false;        % Skewness, split-half, state scatter,
 %% 2. Initialize Output Directories, Parameter Hash & Mouse List
 dirs = cache_utils.ensure_output_dirs(cfg.output_dir);
 [param_hash, cfg_sig] = cache_utils.fingerprint_cfg(cfg);
+
+if cfg.auto_datalad_get
+    cache_utils.ensure_datalad_files(cfg.meta_path, cfg.datalad_cmd);
+end
 
 opts = detectImportOptions(cfg.meta_path);
 opts.VariableNamingRule = 'preserve';

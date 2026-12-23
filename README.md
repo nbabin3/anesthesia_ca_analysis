@@ -4,18 +4,19 @@ Multi-mouse statistical-mechanics, criticality, directed-connectivity, and hybri
 
 ## Quick Start
 
-1. Download the dataset from [doi:10.12751/g-node.lkx6kk](https://doi.org/10.12751/g-node.lkx6kk) via DataLad (`Anesthesia_CA1/Anesthesia/calcium_imaging_transition_state/concatenated/`).
-2. Extract CASCADE spike probabilities (skips already-processed sessions unless `--force` is passed):
+1. Clone the DataLad dataset from [doi:10.12751/g-node.lkx6kk](https://doi.org/10.12751/g-node.lkx6kk). Both Python (`get_events_cascade.py`) and MATLAB (`anesthesia_analysis.m`) **automatically detect git-annex phantom symlinks and run `datalad get`** on only the required Suite2p `.npy` files (`F`, `Fneu`, `iscell`, `stat`) and metadata CSV—never downloading huge raw imaging videos.
+2. Extract CASCADE spike probabilities (auto-fetches phantom `.npy` files and skips already-processed sessions unless `--force` is passed):
    ```bash
    # Single mouse
    python3 get_events_cascade.py --mouse-id 8235
 
-   # Full cohort auto-discovery
+   # Full cohort auto-discovery (fetches phantom files automatically)
    python3 get_events_cascade.py --all-mice
    ```
+   *(Optional: pass `--datalad-cmd /path/to/datalad` if DataLad is in a custom environment, or `--drop-after` to drop fetched `.npy` files afterward.)*
 3. Run `anesthesia_analysis` in MATLAB after setting `cfg.mode` at the top of `anesthesia_analysis.m`:
    - **Single mouse**: `cfg.mode = 'single'; cfg.mouse_ids = {'8235'};`
-   - **Full cohort**: `cfg.mode = 'cohort'; cfg.mouse_ids = {};` (auto-discovers all mice present in `meta_recordings_transition_state.csv` and on disk).
+   - **Full cohort**: `cfg.mode = 'cohort'; cfg.mouse_ids = {};` (auto-discovers all mice present in `meta_recordings_transition_state.csv` and on disk; set `cfg.datalad_drop_after = true` to reclaim disk space after each mouse is cached).
 4. For single-unit electrophysiology comparison, run `anesthesia_ephys_analysis.m`.
 
 ## Systematic Caching & Output Layout
